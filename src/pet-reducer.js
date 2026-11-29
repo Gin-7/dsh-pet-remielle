@@ -602,13 +602,16 @@ export class PetReducer {
     }
 
     if (kind !== 'completed') {
+      const refused = kind === 'error' && event.data?.reason?.error?.code === 'CONTENT_REFUSED'
       this.#update(record, PetState.ERROR, {
         phase: 'turn-end',
-        stage: '需要处理',
+        stage: refused ? '内容被拒' : '需要处理',
         reasonKind: kind,
-        message: kind === 'max-tokens'
-          ? statusCopy('limit', event.seq)
-          : statusCopy('error', event.seq),
+        message: refused
+          ? statusCopy('refused', event.seq)
+          : kind === 'max-tokens'
+            ? statusCopy('limit', event.seq)
+            : statusCopy('error', event.seq),
       })
       return this.#render()
     }

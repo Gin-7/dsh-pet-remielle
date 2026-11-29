@@ -10,7 +10,7 @@
   'use strict'
 
   function dotTipText(page) {
-    return page === 0 ? '点击看余额呀~' : '点击回状态呀~'
+    return page === 0 ? '点一下看看余额？' : '点一下切回状态哦~'
   }
 
   function backboardTipText(project, title) {
@@ -19,8 +19,8 @@
     var t = String(title || '').trim()
     if (p) parts.push(p)
     if (t && t !== p) parts.push(t)
-    if (!parts.length) return '点击跳到这里看一下~'
-    return '点击去看 ' + parts.join(' · ') + ' 哦~'
+    if (!parts.length) return '点一下跳过去看热闹吧~'
+    return '去看看 ' + parts.join(' · ') + ' 吧，共犯~'
   }
 
   // 让背板的点击目标和提示文字成对更新，并在候选目标稳定后再提交。
@@ -151,10 +151,24 @@
     }
   }
 
+  // 校验锚点是否仍在文档树中且具有非零可见盒：已 remove() 或 display:none 的节点
+  // getBoundingClientRect() 会返回全 0，继续排布会把浮层画到窗口左上角（pad=24）。
+  function isAnchorVisible(anchor) {
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return false
+    if (anchor.isConnected === false || anchor.removed === true) return false
+    var r = anchor.getBoundingClientRect()
+    if (!r || !isFinite(r.left) || !isFinite(r.top)) return false
+    var w = isFinite(r.width) ? r.width : (isFinite(r.right) ? r.right - r.left : 0)
+    var h = isFinite(r.height) ? r.height : (isFinite(r.bottom) ? r.bottom - r.top : 0)
+    if (!(w > 0 && h > 0)) return false
+    return true
+  }
+
   // 网页/桌面同一套钳位：用可见宽度自然展开，再把盒子钳进光晕内（可向空侧偏置）。
   // 桌面 showPetTip 在首帧后再按 getWorkArea 收紧 L/T/R/B，算法仍走这里。
+  // 返回 true 表示已成功定位，false 表示锚点失效（调用方应收起浮层）。
   function layoutPetTip(petTip, anchor, L, T, R, B) {
-    if (!petTip || !anchor) return
+    if (!petTip || !isAnchorVisible(anchor)) return false
     var pad = 24
     var gap = 6
     var win = typeof window !== 'undefined' ? window : null
@@ -167,7 +181,9 @@
     if (visR - visL < 80) { visL = 0; visR = W }
     if (visB - visT < 40) { visT = 0; visB = H }
     var r = anchor.getBoundingClientRect()
-    var cx = r.left + r.width / 2
+    var rw = isFinite(r.width) ? r.width : r.right - r.left
+    var rb = isFinite(r.bottom) ? r.bottom : r.top + r.height
+    var cx = r.left + rw / 2
     var visW = visR - visL - pad * 2
     var maxW = Math.min(420, Math.max(80, visW))
     fitTipWrap(petTip, maxW)
@@ -182,7 +198,7 @@
     var minT = visT + pad
     var maxT = visB - th - pad
     var above = r.top - th - gap
-    var below = r.bottom + gap
+    var below = rb + gap
     var top
     if (above >= minT) top = above
     else if (below + th <= visB - pad) top = below
@@ -190,6 +206,7 @@
     else top = visT + Math.max(0, (visB - visT - th) / 2)
     petTip.style.left = left + 'px'
     petTip.style.top = top + 'px'
+    return true
   }
 
   global.__rm2PetTip = {
@@ -200,6 +217,7 @@
     bubbleZoomOf: bubbleZoomOf,
     applyDotTip: applyDotTip,
     onDotLeave: onDotLeave,
+    isAnchorVisible: isAnchorVisible,
     layoutPetTip: layoutPetTip,
   }
   if (typeof module === 'object' && module.exports && typeof window === 'undefined') {

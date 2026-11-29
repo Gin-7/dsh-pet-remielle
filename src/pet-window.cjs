@@ -252,6 +252,11 @@ app.whenReady().then(() => {
     } catch {
       win.setIgnoreMouseEvents(on)
     }
+    // Windows 穿透后 renderer 收不到 mousemove/mouseleave；由主进程主动通知，
+    // 页面才能立即收起悬停浮层，而不是等 20s 兜底计时器。
+    if (win.webContents && typeof win.webContents.send === 'function' && !win.webContents.isDestroyed()) {
+      win.webContents.send('click-through-changed', on)
+    }
   }
   function cursorHits() {
     if (forceInteractive) return true

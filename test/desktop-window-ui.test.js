@@ -97,6 +97,19 @@ test('desktop idle-bubble click defers to an open web client but says so', () =>
   assert.match(html, /else delete anchor\.dataset\.rm2Tip/)
 })
 
+test('desktop tooltip lifecycle guards detached anchors, refresh and click-through', () => {
+  const html = readFileSync(new URL('../src/pet-view.html', import.meta.url), 'utf8')
+  assert.match(html, /if \(gone && gone\.node && petTipAnchor === gone\.node\) hidePetTip\(\)/, '移除卡片前必须收起其浮层')
+  assert.match(html, /if \(!text \|\| bubbleCollapsed \|\| !__tip\.isAnchorVisible\(anchor\)\)/, '离树或零尺寸锚点不得显示浮层')
+  assert.match(html, /if \(!layoutPetTip\(anchor, 0, 0, W, H\)\) \{ hidePetTip\(\); return \}/, '首帧布局失败必须收起')
+  assert.match(html, /if \(bubbleCollapsed \|\| !__tip\.isAnchorVisible\(anchor\)\) \{ hidePetTip\(\); return \}/, 'getWorkArea 异步回调必须重新校验锚点')
+  assert.match(html, /if \(!interactive && petTipAnchor && !petTipTransient\) hidePetTip\(\)/, '切回透明穿透时必须收起浮层')
+  assert.match(html, /window\.petBridge\.onClickThroughChanged/, 'Windows 穿透必须监听主进程通知')
+  const main = readFileSync(new URL('../src/pet-window.cjs', import.meta.url), 'utf8')
+  assert.match(main, /win\.webContents\.send\('click-through-changed', on\)/, '主进程必须主动通知穿透状态')
+  assert.match(html, /function refreshPetTip\(anchor\)/, '快照刷新必须走不续命的 refresh 路径')
+})
+
 test('pet-view menu expands to the work-area box and restores on close', () => {
   // 打开菜单先离屏测量再定位：扩窗 ipc 往返期间菜单不能闪现在 fixed 默认位置。
   // 落点计算（锚角色 / 包围盒 / MENU_GLOW / 400×520 锚框）是 pet-view.html 的内部

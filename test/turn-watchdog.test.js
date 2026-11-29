@@ -52,7 +52,7 @@ test('turn watchdog kills stalled turns but spares sessions waiting on the human
   const state = messages.filter((m) => m.kind === PetMessageKind.STATE).at(-1)
   assert.equal(state.state, PetState.IDLE)
   assert.equal(state.stage, '已停止')
-  assert.equal(state.message, '任务已经停下来啦')
+  assert.equal(state.message, '任务先停在这里，幕布暂时落下啦~')
   // 已停止的记录不再出现在牌叠里
   assert.deepEqual(reducer.states(), [])
 

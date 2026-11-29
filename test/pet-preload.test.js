@@ -22,11 +22,16 @@ function loadPreload() {
   const invoked = []
   let exposed = null
   let exposedName = null
+  const listeners = new Map()
   const ipcRenderer = {
     send: (channel, ...args) => sent.push({ channel, args }),
     invoke: (channel, ...args) => {
       invoked.push({ channel, args })
       return Promise.resolve({})
+    },
+    on: (channel, listener) => listeners.set(channel, listener),
+    removeListener: (channel, listener) => {
+      if (listeners.get(channel) === listener) listeners.delete(channel)
     },
   }
   const contextBridge = {
@@ -41,7 +46,16 @@ function loadPreload() {
     console,
   }
   runInNewContext(SRC, sandbox, { filename: 'pet-preload.cjs' })
-  return { bridge: exposed, exposedName, sent, invoked, lastSend: () => sent.at(-1), lastInvoke: () => invoked.at(-1) }
+  return {
+    bridge: exposed,
+    exposedName,
+    sent,
+    invoked,
+    lastSend: () => sent.at(-1),
+    lastInvoke: () => invoked.at(-1),
+    emit: (channel, ...args) => listeners.get(channel)?.({}, ...args),
+    listenerCount: (channel) => listeners.has(channel) ? 1 : 0,
+  }
 }
 
 test('exposes exactly one petBridge namespace', () => {
@@ -55,6 +69,7 @@ test('exposes exactly one petBridge namespace', () => {
     'dragEnd', 'dragMove', 'dragStart',
     'getInitialPosition', 'getPosition', 'getWorkArea',
     'menuExpand', 'menuRestore',
+    'onClickThroughChanged',
     'openDshPage', 'resetPosition',
     'setClickThrough', 'setForceInteractive', 'setHitRects',
   ])
@@ -72,6 +87,20 @@ test('click-through and force-interactive are coerced to booleans', () => {
     bridge[method](undefined)
     assert.deepEqual(lastSend(), { channel, args: [false] })
   }
+})
+
+test('click-through changes reach the renderer and unsubscribe cleanly', () => {
+  const { bridge, emit, listenerCount } = loadPreload()
+  const seen = []
+  const unsubscribe = bridge.onClickThroughChanged((on) => seen.push(on))
+  assert.equal(listenerCount('click-through-changed'), 1)
+  emit('click-through-changed', 1)
+  emit('click-through-changed', 0)
+  assert.deepEqual(seen, [true, false])
+  unsubscribe()
+  assert.equal(listenerCount('click-through-changed'), 0)
+  emit('click-through-changed', 1)
+  assert.deepEqual(seen, [true, false])
 })
 
 test('drag coordinates are coerced to finite numbers, missing becomes 0', () => {

@@ -15,6 +15,11 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('petBridge', {
   setClickThrough: (on) => ipcRenderer.send('set-click-through', Boolean(on)),
+  onClickThroughChanged: (callback) => {
+    const listener = (_event, on) => callback(Boolean(on))
+    ipcRenderer.on('click-through-changed', listener)
+    return () => ipcRenderer.removeListener('click-through-changed', listener)
+  },
   setForceInteractive: (on) => ipcRenderer.send('force-interactive', Boolean(on)),
   setHitRects: (rects) => ipcRenderer.send('hit-rects', rects),
   dragStart: (clientX, clientY) => ipcRenderer.send('drag-start', Number(clientX) || 0, Number(clientY) || 0),

@@ -6,16 +6,16 @@ const require = createRequire(import.meta.url)
 const tip = require('../src/pet-tip.cjs')
 
 test('dot tip copy follows the bubble page', () => {
-  assert.equal(tip.dotTipText(0), '点击看余额呀~')
-  assert.equal(tip.dotTipText(1), '点击回状态呀~')
+  assert.equal(tip.dotTipText(0), '点一下看看余额？')
+  assert.equal(tip.dotTipText(1), '点一下切回状态哦~')
 })
 
 test('backboard tip joins workspace and conversation title without brackets', () => {
-  assert.equal(tip.backboardTipText('dsh-pet-remielle', '审查提示框颜色与溢出问题'), '点击去看 dsh-pet-remielle · 审查提示框颜色与溢出问题 哦~')
-  assert.equal(tip.backboardTipText('dsh-pet-remielle', ''), '点击去看 dsh-pet-remielle 哦~')
-  assert.equal(tip.backboardTipText('', '审查提示框颜色与溢出问题'), '点击去看 审查提示框颜色与溢出问题 哦~')
-  assert.equal(tip.backboardTipText('same', 'same'), '点击去看 same 哦~')
-  assert.equal(tip.backboardTipText('', ''), '点击跳到这里看一下~')
+  assert.equal(tip.backboardTipText('dsh-pet-remielle', '审查提示框颜色与溢出问题'), '去看看 dsh-pet-remielle · 审查提示框颜色与溢出问题 吧，共犯~')
+  assert.equal(tip.backboardTipText('dsh-pet-remielle', ''), '去看看 dsh-pet-remielle 吧，共犯~')
+  assert.equal(tip.backboardTipText('', '审查提示框颜色与溢出问题'), '去看看 审查提示框颜色与溢出问题 吧，共犯~')
+  assert.equal(tip.backboardTipText('same', 'same'), '去看看 same 吧，共犯~')
+  assert.equal(tip.backboardTipText('', ''), '点一下跳过去看热闹吧~')
 })
 
 test('backboard stabilizer debounces paired target and tip without stale commits', () => {
@@ -90,19 +90,19 @@ test('applyDotTip writes overlay text and clears native title', () => {
   const dot = { dataset: {}, title: '切到余额' }
   const shown = []
   tip.applyDotTip(dot, 0, null, (anchor) => shown.push(anchor))
-  assert.equal(dot.dataset.rm2Tip, '点击看余额呀~')
+  assert.equal(dot.dataset.rm2Tip, '点一下看看余额？')
   assert.equal(dot.title, '')
   assert.deepEqual(shown, [])
   tip.applyDotTip(dot, 1, dot, (anchor) => shown.push(anchor))
-  assert.equal(dot.dataset.rm2Tip, '点击回状态呀~')
+  assert.equal(dot.dataset.rm2Tip, '点一下切回状态哦~')
   assert.deepEqual(shown, [dot])
 })
 
 test('onDotLeave keeps, restores the card, or hides', () => {
-  const dot = { dataset: { rm2Tip: '点击看余额呀~' } }
+  const dot = { dataset: { rm2Tip: '点一下看看余额？' } }
   const dots = { parentNode: null }
   const card = {
-    dataset: { rm2Tip: '点击跳到这里看一下~' },
+    dataset: { rm2Tip: '点一下跳过去看热闹吧~' },
     contains(node) { return node === card },
   }
   dots.parentNode = card
@@ -137,7 +137,7 @@ test('layoutPetTip clamps into the visible area and only wraps when needed', () 
   }
 
   // 贴右边界的短文案：撑到可见宽度上限、不拆字、整体滑进光晕
-  const edge = place('点击看余额呀~', 200, 40, at(1100, 8))
+  const edge = place('点一下看看余额？', 200, 40, at(1100, 8))
   assert.equal(Number.parseFloat(edge.style.maxWidth), 420)
   assert.equal(edge.style.whiteSpace, 'nowrap')
   assert.equal(edge.style.wordBreak, 'normal')
@@ -149,7 +149,7 @@ test('layoutPetTip clamps into the visible area and only wraps when needed', () 
   assert.ok(top + 40 <= 800 - 24, `bottom ${top + 40}`)
 
   // 放得下的背板长文案同样不换行
-  const backboard = place('点击去看 dsh-pet-remielle · 审查提示框颜色与溢出问题 哦~', 360, 40, at(100, 80))
+  const backboard = place('去看看 dsh-pet-remielle · 审查提示框颜色与溢出问题 吧，共犯~', 360, 40, at(100, 80))
   assert.equal(backboard.style.whiteSpace, 'nowrap')
   assert.equal(backboard.style.wordBreak, 'normal')
 
@@ -162,4 +162,39 @@ test('layoutPetTip clamps into the visible area and only wraps when needed', () 
   const multiline = place('第一行\n第二行', 100, 80, at(100, 80))
   assert.equal(multiline.style.whiteSpace, 'pre-wrap')
   assert.equal(multiline.style.wordBreak, 'break-all')
+})
+
+test('layoutPetTip rejects detached and zero-sized anchors instead of clamping to the origin', () => {
+  const petTip = { style: {}, offsetWidth: 200, offsetHeight: 40, textContent: '提示' }
+  const detached = {
+    isConnected: false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }),
+  }
+  assert.equal(tip.isAnchorVisible(detached), false)
+  assert.equal(tip.layoutPetTip(petTip, detached, 0, 0, 1280, 800), false)
+  assert.equal(petTip.style.left, undefined)
+  assert.equal(petTip.style.top, undefined)
+
+  const hidden = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }),
+  }
+  assert.equal(tip.isAnchorVisible(hidden), false)
+  assert.equal(tip.layoutPetTip(petTip, hidden, 0, 0, 1280, 800), false)
+
+  const visible = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ left: 100, top: 80, width: 180, height: 68, right: 280, bottom: 148 }),
+  }
+  assert.equal(tip.isAnchorVisible(visible), true)
+  assert.equal(tip.layoutPetTip(petTip, visible, 0, 0, 1280, 800), true)
+
+  // 某些测试桩/旧 WebView 只给 top/bottom：同样应算出有限坐标，而非 NaN。
+  const edgeRect = {
+    isConnected: true,
+    getBoundingClientRect: () => ({ left: 100, top: 80, right: 280, bottom: 148 }),
+  }
+  assert.equal(tip.layoutPetTip(petTip, edgeRect, 0, 0, 1280, 800), true)
+  assert.ok(Number.isFinite(Number.parseFloat(petTip.style.left)))
+  assert.ok(Number.isFinite(Number.parseFloat(petTip.style.top)))
 })

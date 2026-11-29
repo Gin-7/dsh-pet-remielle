@@ -281,6 +281,7 @@
   var petTipTimer = 0
   function hidePetTip() {
     petTipAnchor = null
+    petTipTransient = false
     if (petTipTimer) {
       clearTimeout(petTipTimer)
       petTipTimer = 0
@@ -288,28 +289,35 @@
     if (petTip) petTip.style.display = 'none'
   }
   function layoutPetTip(anchor, L, T, R, B) {
-    __tip.layoutPetTip(petTip, anchor, L, T, R, B)
+    return __tip.layoutPetTip(petTip, anchor, L, T, R, B)
   }
   // 一次性提示：把锚点的 tip 换成指定文案显示 ms 毫秒后还原。
   // 用于「按设计没有执行某个动作」的时刻——比什么都不做更可解释。
   var TRANSIENT_TIP_MS = 2600
+  var petTipTransient = false
   function showTransientTip(anchor, text, ms) {
     if (!anchor || !anchor.dataset) return
     var had = Object.prototype.hasOwnProperty.call(anchor.dataset, 'rm2Tip')
     var prev = anchor.dataset.rm2Tip
     anchor.dataset.rm2Tip = text
+    petTipTransient = true
     showPetTip(anchor)
     window.setTimeout(function () {
+      petTipTransient = false
       if (had) anchor.dataset.rm2Tip = prev
       else delete anchor.dataset.rm2Tip
-      // 还原后若鼠标仍悬停在锚点上，showPetTip 会用原 tooltip 接管；
-      // 已移开则 renderBubble 那侧的 hidePetTip 已经收尾。
-      if (petTipAnchor === anchor) showPetTip(anchor)
+      // 还原后若鼠标仍悬停在锚点上，refreshPetTip 会用原 tooltip 接管；
+      // 已移开或已无原 tooltip 则自动收起。
+      if (petTipAnchor === anchor) refreshPetTip(anchor)
     }, ms || TRANSIENT_TIP_MS)
   }
-  function showPetTip(anchor) {
+  function showPetTip(anchor, isRefresh) {
     var text = anchor && anchor.dataset ? anchor.dataset.rm2Tip : ''
-    if (!text) { hidePetTip(); return }
+    if (!text || bubbleCollapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
+    // 5s 轮询刷新时若鼠标已离开锚点（透明窗 click-through 漏派 mouseleave），立刻收起而不续命。
+    if (isRefresh && !petTipTransient && typeof anchor.matches === 'function') {
+      try { if (!anchor.matches(':hover')) { hidePetTip(); return } } catch (e) { /* stub/unsupported */ }
+    }
     if (!petTip) {
       petTip = document.createElement('div')
       petTip.className = 'rm2-pet-tip'
@@ -320,33 +328,39 @@
     petTip.style.top = '0px'
     petTip.style.display = 'block'
     petTipAnchor = anchor
-    if (petTipTimer) clearTimeout(petTipTimer)
-    petTipTimer = setTimeout(function () {
-      petTipTimer = 0
-      hidePetTip()
-    }, 20000)
+    if (!isRefresh || !petTipTimer) {
+      if (petTipTimer) clearTimeout(petTipTimer)
+      petTipTimer = setTimeout(function () {
+        petTipTimer = 0
+        hidePetTip()
+      }, 20000)
+    }
     var W = window.innerWidth || 400
     var H = window.innerHeight || 520
-    layoutPetTip(anchor, 0, 0, W, H)
+    if (!layoutPetTip(anchor, 0, 0, W, H)) { hidePetTip(); return }
     if (window.petBridge && window.petBridge.getWorkArea) {
       window.petBridge.getWorkArea().then(function (wa) {
         if (petTipAnchor !== anchor || !petTip || petTip.style.display === 'none') return
+        if (bubbleCollapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
         var L = Number(wa && wa.left)
         var T = Number(wa && wa.top)
         var R = Number(wa && wa.right)
         var B = Number(wa && wa.bottom)
-        layoutPetTip(
+        if (!layoutPetTip(
           anchor,
           Number.isFinite(L) ? L : 0,
           Number.isFinite(T) ? T : 0,
           Number.isFinite(R) ? R : W,
           Number.isFinite(B) ? B : H,
-        )
+        )) hidePetTip()
       }).catch(function () {})
     }
   }
+  function refreshPetTip(anchor) {
+    showPetTip(anchor, true)
+  }
   function syncDotTip() {
-    __tip.applyDotTip(bubbleDot, currentBubblePage, petTipAnchor, showPetTip)
+    __tip.applyDotTip(bubbleDot, currentBubblePage, petTipAnchor, refreshPetTip)
   }
   function onDotLeave(e) {
     __tip.onDotLeave(e, bubbleDot, bubbleDots, showPetTip, hidePetTip)
@@ -355,7 +369,7 @@
     var el = bubbleEls.get(BUBBLE_BACKBOARD_ID)
     if (el && el.node) {
       el.node.dataset.rm2Tip = tip
-      if (petTipAnchor === el.node) showPetTip(el.node)
+      if (petTipAnchor === el.node) refreshPetTip(el.node)
     }
   }
   var backboardStabilizer = __tip.createBackboardStabilizer(
@@ -384,6 +398,7 @@
       var uo = lastSnapshot.showBubble !== false && lastSnapshot.showBubbleUsage === true
       if (!(so && uo)) return
     }
+    hidePetTip()
     switchBubblePage(currentBubblePage === 0 ? 1 : 0)
   }
   bubbleDot.addEventListener('click', function (e) { e.stopPropagation(); switchBubblePage(currentBubblePage === 0 ? 1 : 0) })
@@ -394,6 +409,7 @@
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'hidden') hidePetTipOnLeave()
   })
+  document.addEventListener('mouseleave', hidePetTipOnLeave)
   window.addEventListener('scroll', hidePetTipOnLeave, true)
   document.addEventListener('pointerdown', hidePetTipOnLeave, true)
   syncDotTip()
@@ -496,11 +512,20 @@
   }
   function syncClickThrough(e) {
     if (dragState || menuOpen) return
-    if (window.petBridge) window.petBridge.setClickThrough(!hitInteractive(e))
+    var interactive = hitInteractive(e)
+    // 鼠标移入透明穿透区时浏览器可能漏派卡片 mouseleave，同步收起浮层。
+    if (!interactive && petTipAnchor && !petTipTransient) hidePetTip()
+    if (window.petBridge) window.petBridge.setClickThrough(!interactive)
   }
   imgEl.addEventListener('load', reportHitRects)
   window.addEventListener('resize', reportHitRects)
   window.addEventListener('mousemove', syncClickThrough, { passive: true })
+  // Windows 进入穿透后 renderer 不再收到 mousemove，主进程的通知是唯一可靠出口。
+  if (window.petBridge && window.petBridge.onClickThroughChanged) {
+    window.petBridge.onClickThroughChanged(function (on) {
+      if (on && petTipAnchor && !petTipTransient) hidePetTip()
+    })
+  }
 
   // --- right-click menu ---
   // 与网页端 src/client.core.js buildMenuContent 同骨架、同顺序、同名条目：
@@ -1029,7 +1054,7 @@
         // 但页面卡住」误判成没开、进而堆出一串标签。两害相权，这里选择保证不堆标签，
         // 代价是至少让用户知道发生了什么。
         if (!(lastSnapshot && lastSnapshot.webClients > 0)) __tip.openIdleDshPage(window.petBridge)
-        else showTransientTip(el.node, '网页端已经开着啦，切过去看看~')
+        else showTransientTip(el.node, '网页端已经开着呢，切过去就好啦，共犯~')
         return
       }
       // 假背板：点击时按当帧排序动态解析第 2 名会话并跳转。
@@ -1070,7 +1095,7 @@
     if (entry.backboard) {
       commitBubbleTitle(el, '', '')
       __bubbleTitle.applyBackboardChrome(el, entry, index)
-      if (petTipAnchor === el.node) showPetTip(el.node)
+      if (petTipAnchor === el.node) refreshPetTip(el.node)
       return
     }
     if (!text && !detail) {
@@ -1105,7 +1130,7 @@
       completed: completed,
       attention: attention,
     })
-    if (petTipAnchor === el.node) showPetTip(el.node)
+    if (petTipAnchor === el.node) refreshPetTip(el.node)
   }
   // ---- 空闲自动收起 / 单击展开（与网页端同构）----
   var bubbleIdleMs = 60000
@@ -1119,6 +1144,7 @@
   function setBubbleCollapsed(collapsed) {
     if (bubbleCollapsed === collapsed) return
     bubbleCollapsed = collapsed
+    if (collapsed) hidePetTip()
     // 状态牌叠与用量单气泡共用同一份收起状态（与网页端同构）
     for (const node of [bubbleStack, bubbleEl]) {
       if (collapsed) node.classList.add('bubble-collapsed')
@@ -1267,6 +1293,7 @@
       if (!seen.has(key)) {
         var gone = bubbleEls.get(key)
         clearBubbleTitleTimer(gone)
+        if (gone && gone.node && petTipAnchor === gone.node) hidePetTip()
         if (gone && gone.node && gone.node.remove) gone.node.remove()
         bubbleEls.delete(key)
       }
@@ -1393,6 +1420,7 @@
       imgEl.style.display = 'none'
       bubbleEl.style.display = 'none'
       bubbleStack.style.display = 'none'
+      hidePetTip()
       if (menuOpen) closeMenu()
       else { setForceInteractive(false); reportHitRects() }
       return
@@ -1438,12 +1466,14 @@
       show = show && statusOn
       bubbleStack.style.display = show ? 'flex' : 'none'
       if (show) updateBubbles(snapshot)
+      else if (petTipAnchor) hidePetTip()
       bubbleEl.style.display = 'none'
       bubbleEl.classList.remove('rm2-bubble-balance')
       titleEl.textContent = ''
       detailEl.textContent = ''
     } else if (cur === 1) {
       bubbleStack.style.display = 'none'
+      if (petTipAnchor && petTipAnchor !== bubbleDot) hidePetTip()
       if (bubbleDots.parentNode !== bubbleEl) bubbleEl.appendChild(bubbleDots)
       bubbleEl.classList.add('rm2-bubble-balance')
       show = show && !!balanceFrame && balanceFrame.kind === 'balance'
@@ -1654,6 +1684,7 @@
   // Mouse wheel: resize the pet (persisted through host config).
   window.addEventListener('wheel', function (e) {
     e.preventDefault()
+    hidePetTip()
     if (!lastSnapshot) return
     var delta = e.deltaY < 0 ? 0.05 : -0.05
     // 以本地未确认值为基数，避免快速滚动时每格都从旧服务器值 +0.05

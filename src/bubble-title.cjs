@@ -170,17 +170,17 @@
     if (view.approval) return view.detailShown || ''
     // 卡片点击只会打开/切换会话，不会直接回答问题或批准计划——提示只说这个动作。
     // 已经在当前会话时连切换都没有，改成说明它就在这里。
-    var where = view.current ? '（就在这儿呢）' : '，点一下跳过去看看呢'
+    var where = view.current ? '（就在这儿呢~）' : '，点一下跳过去瞧瞧吧~'
     if (view.planReview) {
       return (view.planSummary ? PLAN_MARKER + '：' + view.planSummary : PLAN_MARKER) + where
     }
     if (view.ask) {
-      return (view.askSummary ? '提问：' + view.askSummary : '有个问题要问你') + where
+      return (view.askSummary ? '问答游戏：「' + view.askSummary + '」' : '有场问答游戏等你呢') + where
     }
-    if (view.completed) return '完成啦~ 点击查看结果哦'
-    if (view.current) return '就在这儿呢~'
-    if (view.attention) return '轮到你啦，点击跳到这里处理呢'
-    return '点击跳到这里看一下~'
+    if (view.completed) return '这一幕落幕啦~ 点一下验收成果吧，共犯'
+    if (view.current) return '就在这儿呢，不用乱找啦~'
+    if (view.attention) return '轮到你出场啦，共犯~ 点一下跳过去处理'
+    return '点一下跳过去看热闹吧~'
   }
 
   // 假背板：固定高度空方框，仅展示 +N；点击由 activate 动态解析第二层。

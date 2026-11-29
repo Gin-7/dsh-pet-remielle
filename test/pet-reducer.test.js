@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PetMessageKind, PetState } from '../src/protocol.js'
 import { PetReducer, moodFor } from '../src/pet-reducer.js'
+import { statusCopyLibrary } from '../src/status-copy.js'
 
 function session(id = 's1', extra = {}) {
   return { header: { id, ...extra.header }, ...extra }
@@ -628,6 +629,18 @@ test('turn/end error -> durable ERROR attention', () => {
   const states = reducer.states()
   assert.equal(states.length, 1)
   assert.equal(states[0].attention, true)
+})
+
+test('turn/end CONTENT_REFUSED -> dedicated refusal copy', () => {
+  const reducer = new PetReducer()
+  const state = latestState(reducer, session(), [
+    event('turn/start'),
+    event('turn/end', { reason: { kind: 'error', error: { code: 'CONTENT_REFUSED', message: 'refused' } } }, 2),
+  ])
+  assert.equal(state.state, PetState.ERROR)
+  assert.equal(state.stage, '内容被拒')
+  assert.equal(reducer.states()[0].attention, true)
+  assert.ok(statusCopyLibrary.refused.includes(state.message), 'must use the dedicated refusal copy')
 })
 
 // dismissError 只处理"要人处理"的 ERROR 卡：其余状态与未知 id 必须是无操作，

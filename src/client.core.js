@@ -1512,11 +1512,15 @@ function mountPet(ctx) {
     if (petTip) petTip.style.display = 'none'
   }
   function layoutPetTip(anchor, L, T, R, B) {
-    __tip.layoutPetTip(petTip, anchor, L, T, R, B)
+    return __tip.layoutPetTip(petTip, anchor, L, T, R, B)
   }
-  function showPetTip(anchor) {
+  function showPetTip(anchor, isRefresh) {
     var text = anchor && anchor.dataset ? anchor.dataset.rm2Tip : ''
-    if (!text) { hidePetTip(); return }
+    if (!text || bubbleCollapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
+    // 轮询/SSE 刷新若发现鼠标已不在锚点上（mouseleave 丢失），直接收起而不续命。
+    if (isRefresh && typeof anchor.matches === 'function') {
+      try { if (!anchor.matches(':hover')) { hidePetTip(); return } } catch (e) { /* stub/unsupported */ }
+    }
     if (!petTip) {
       petTip = mk('div', '')
       petTip.className = 'rm2-pet-tip'
@@ -1529,17 +1533,23 @@ function mountPet(ctx) {
     petTipAnchor = anchor
     // 截屏/拖窗口/切标签时不会触发 mouseleave，浮层会一直钉在屏幕上；
     // 除了 blur/visibility 监听，这里再加一道兜底计时，保证它总会消失。
-    if (petTipTimer) clearTimeout(petTipTimer)
-    petTipTimer = setTimeout(function () {
-      petTipTimer = 0
-      hidePetTip()
-    }, 20000)
+    // 仅在新悬停时重置计时器：3s 轮询刷新只更新文案/位置，不无限续命 20s 兜底。
+    if (!isRefresh || !petTipTimer) {
+      if (petTipTimer) clearTimeout(petTipTimer)
+      petTipTimer = setTimeout(function () {
+        petTipTimer = 0
+        hidePetTip()
+      }, 20000)
+    }
     var W = window.innerWidth || 1280
     var H = window.innerHeight || 800
-    layoutPetTip(anchor, 0, 0, W, H)
+    if (!layoutPetTip(anchor, 0, 0, W, H)) hidePetTip()
+  }
+  function refreshPetTip(anchor) {
+    showPetTip(anchor, true)
   }
   function syncDotTip() {
-    __tip.applyDotTip(bubbleDot, currentBubblePage, petTipAnchor, showPetTip)
+    __tip.applyDotTip(bubbleDot, currentBubblePage, petTipAnchor, refreshPetTip)
   }
   function onDotLeave(e) {
     __tip.onDotLeave(e, bubbleDot, bubbleDots, showPetTip, hidePetTip)
@@ -1548,7 +1558,7 @@ function mountPet(ctx) {
     var el = bubbleEls.get(BUBBLE_BACKBOARD_ID)
     if (el && el.node) {
       el.node.dataset.rm2Tip = tip
-      if (petTipAnchor === el.node) showPetTip(el.node)
+      if (petTipAnchor === el.node) refreshPetTip(el.node)
     }
   }
   var currentBubblePage = 0
@@ -1577,6 +1587,7 @@ function mountPet(ctx) {
   }
   window.addEventListener('blur', hidePetTipOnLeave)
   document.addEventListener('visibilitychange', hidePetTipOnVisibility)
+  document.addEventListener('mouseleave', hidePetTipOnLeave)
   window.addEventListener('scroll', hidePetTipOnLeave, true)
   document.addEventListener('pointerdown', hidePetTipOnLeave, true)
   syncDotTip()
@@ -1589,6 +1600,7 @@ function mountPet(ctx) {
       var uo = lastSnapshot.showBubble !== false && lastSnapshot.showBubbleUsage === true
       if (!(so && uo)) return
     }
+    hidePetTip()
     switchBubblePage(currentBubblePage === 0 ? 1 : 0)
   }
   bubble.addEventListener('wheel', onBubbleWheel, { passive: false })
@@ -2234,7 +2246,7 @@ function mountPet(ctx) {
     if (entry.backboard) {
       commitBubbleTitle(el, '', '')
       __bubbleTitle.applyBackboardChrome(el, entry, index)
-      if (petTipAnchor === el.node) showPetTip(el.node)
+      if (petTipAnchor === el.node) refreshPetTip(el.node)
       return
     }
     if (!text && !detail) {
@@ -2270,10 +2282,10 @@ function mountPet(ctx) {
       completed: completed,
       attention: attention,
     })
-    if (petTipAnchor === el.node) showPetTip(el.node)
+    if (petTipAnchor === el.node) refreshPetTip(el.node)
   }
   // 与宿主 src/status-copy.js 的 success 文案池保持一致（网页包不含该模块，此处内联）。
-  var SUCCESS_COPY_POOL = ['这次任务搞定啦~', '这一轮顺利完成哦', '任务完成咯，干得漂亮']
+  var SUCCESS_COPY_POOL = ['这一幕完美落幕，干得漂亮~', '任务完成啦，亲爱的共犯~', '好戏收场，结果还满意吗？']
   function seedNumberOf(seed) {
     var text = String(seed == null ? '' : seed)
     var total = 0
@@ -2295,6 +2307,7 @@ function mountPet(ctx) {
   function setBubbleCollapsed(collapsed) {
     if (bubbleCollapsed === collapsed) return
     bubbleCollapsed = collapsed
+    if (collapsed) hidePetTip()
     // 状态牌叠与用量单气泡共用同一份收起状态：两者都是"气泡"，其中一个可见时
     // 空闲收起对它们生效；点击宠物展开对当前可见的那个生效。
     for (const node of [bubbleStack, bubble]) {
@@ -2534,6 +2547,7 @@ function mountPet(ctx) {
       if (!seen.has(key)) {
         var el = bubbleEls.get(key)
         clearBubbleTitleTimer(el)
+        if (el && el.node && petTipAnchor === el.node) hidePetTip()
         if (el && el.node && el.node.remove) el.node.remove()
         bubbleEls.delete(key)
       }
@@ -2633,6 +2647,7 @@ function mountPet(ctx) {
       show = show && statusOn
       bubbleStack.style.display = show ? 'flex' : 'none'
       if (show) updateBubbles(snapshot)
+      else if (petTipAnchor) hidePetTip()
       // 圆点由 updateBubbles 挂到顶卡（第一张可读卡）垂直居中；状态页不显示单气泡，避免与堆叠卡重叠成空气泡
       bubble.style.display = 'none'
       bubble.classList.remove('rm2-bubble-balance')
@@ -2641,6 +2656,7 @@ function mountPet(ctx) {
     } else if (cur === 1) {
       // 余额页：隐藏堆叠卡，渲染 balanceFrame 数据
       bubbleStack.style.display = 'none'
+      if (petTipAnchor && petTipAnchor !== bubbleDot) hidePetTip()
       if (bubbleDots.parentNode !== bubble) bubble.appendChild(bubbleDots)
       bubble.classList.add('rm2-bubble-balance')
       show = show && !!balanceFrame && balanceFrame.kind === 'balance'
@@ -2774,6 +2790,7 @@ function mountPet(ctx) {
       if (desktopHideTimer) { window.clearTimeout(desktopHideTimer); desktopHideTimer = null }
       if (root.style.display !== 'none') {
         root.style.display = 'none'
+        hidePetTip()
         closeMenu()
       }
       return
@@ -2789,6 +2806,7 @@ function mountPet(ctx) {
     if (pendingDesktopHide) {
       if (root.style.display !== 'none') {
         root.style.display = 'none'
+        hidePetTip()
         closeMenu()
       }
       return
@@ -2906,6 +2924,7 @@ function mountPet(ctx) {
     hidden = v
     if (v) {
       root.style.display = 'none'
+      hidePetTip()
     } else {
       root.style.display = ''
       // 显示时量得到真实尺寸，补落点校正隐藏期间用兜底尺寸算出的位置
@@ -3254,6 +3273,7 @@ function mountPet(ctx) {
   // Mouse wheel: resize the pet (persisted through config).
   dock.addEventListener('wheel', function (e) {
     e.preventDefault()
+    hidePetTip()
     if (!lastSnapshot) return
     var delta = e.deltaY < 0 ? 0.05 : -0.05
     // 以本地未确认值为基数：否则快速滚动时每格都拿旧的服务器值 +0.05，
@@ -3509,6 +3529,7 @@ function mountPet(ctx) {
     window.removeEventListener('resize', onViewportResize)
     window.removeEventListener('blur', hidePetTipOnLeave)
     document.removeEventListener('visibilitychange', hidePetTipOnVisibility)
+    document.removeEventListener('mouseleave', hidePetTipOnLeave)
     window.removeEventListener('scroll', hidePetTipOnLeave, true)
     document.removeEventListener('pointerdown', hidePetTipOnLeave, true)
     document.removeEventListener('visibilitychange', onCurrentSessionVisibilityChange)

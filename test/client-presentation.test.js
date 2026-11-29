@@ -53,7 +53,7 @@ test('multi-session deck renders an inert backboard with a dynamic click target'
   assert.equal(backboard.children.find((node) => node.className === 'rm2-pet-bubble-stack-count').textContent, '+2')
   assert.equal(hasCard('让我想想最优解是什么'), false)
   assert.equal(hasCard('正在检查剩余问题'), false)
-  assert.equal(backboard.dataset.rm2Tip, '点击跳到这里看一下~')
+  assert.equal(backboard.dataset.rm2Tip, '点一下跳过去看热闹吧~')
   harness.send({
     ...base,
     sessions: [
@@ -63,7 +63,7 @@ test('multi-session deck renders an inert backboard with a dynamic click target'
     ],
   })
   harness.flushTitleTimers()
-  assert.equal(backboard.dataset.rm2Tip, '点击去看 dsh-pet-remielle · 审查提示框颜色与溢出问题 哦~')
+  assert.equal(backboard.dataset.rm2Tip, '去看看 dsh-pet-remielle · 审查提示框颜色与溢出问题 吧，共犯~')
   // 点击背板：按当帧排序动态解析第 2 名（second）并跳转。
   harness.click(backboard)
   assert.deepEqual(harness.opened, ['second'])
@@ -97,16 +97,16 @@ test('backboard tip stays paired with its click target', () => {
   harness.send({ ...base, sessions: [mk('first', 30, '首个对话'), mk('second', 20, '第二个对话')] })
   const backboard = harness.elements.find((node) => String(node.className).includes('backboard'))
   assert.ok(backboard)
-  assert.equal(backboard.dataset.rm2Tip, '点击去看 第二个对话 哦~')
+  assert.equal(backboard.dataset.rm2Tip, '去看看 第二个对话 吧，共犯~')
 
   harness.send({ ...base, sessions: [mk('first', 10, '首个对话'), mk('third', 40, '第三个对话')] })
   // 新排序先进入防抖，背板提示与点击目标仍保持上一对。
-  assert.equal(backboard.dataset.rm2Tip, '点击去看 第二个对话 哦~')
+  assert.equal(backboard.dataset.rm2Tip, '去看看 第二个对话 吧，共犯~')
   harness.click(backboard)
   assert.deepEqual(harness.opened, ['second'])
 
   harness.flushTitleTimers()
-  assert.equal(backboard.dataset.rm2Tip, '点击去看 第三个对话 哦~')
+  assert.equal(backboard.dataset.rm2Tip, '去看看 第三个对话 吧，共犯~')
   harness.click(backboard)
   assert.deepEqual(harness.opened, ['second', 'third'])
 })
@@ -124,7 +124,7 @@ test('backboard tip fills conversation title from sessions.list when snapshot om
   })
   const backboard = harness.elements.find((node) => String(node.className).includes('backboard'))
   assert.ok(backboard, 'backboard card should exist')
-  assert.equal(backboard.dataset.rm2Tip, '点击去看 dsh-pet-remielle · 审查提示框颜色与溢出问题 哦~')
+  assert.equal(backboard.dataset.rm2Tip, '去看看 dsh-pet-remielle · 审查提示框颜色与溢出问题 吧，共犯~')
 })
 
 test('title clipping ignores long detail text for short approval titles', () => {
@@ -203,7 +203,7 @@ test('web pet tip follows dark theme and stays inside the viewport', () => {
   enter()
   const tip = harness.elements.find((node) => node.className === 'rm2-pet-tip')
   assert.ok(tip, 'missing .rm2-pet-tip')
-  assert.equal(tip.textContent, '点击跳到这里看一下~')
+  assert.equal(tip.textContent, '点一下跳过去看热闹吧~')
   // 视口钳位本身由 test/pet-tip.test.js 直接对 layoutPetTip 断言（显式注入
   // offsetWidth/offsetHeight，覆盖 24px 光晕、maxWidth 420 与四种换行场景）。
   // 这里用 stub 的 offsetWidth(=字数×12) / offsetHeight(=68) 再算一遍，得到的是
@@ -280,4 +280,56 @@ test('hover tip hides when the window loses focus or something is clicked', () =
   assert.equal(tip.style.display, 'block')
   harness.dispatchDocumentEvent('pointerdown')
   assert.equal(tip.style.display, 'none', '点击其它地方应收起浮层')
+})
+
+test('removing a hovered card also hides its tooltip', () => {
+  const harness = createHarness()
+  const working = {
+    sessionId: 's1',
+    state: 'WORKING',
+    phase: 'output',
+    message: '正在输出回答哦',
+    detail: 'dsh-pet-remielle · 输出阶段',
+  }
+  harness.send({ ...base, sessions: [working] })
+  const card = harness.card('正在输出回答哦')
+  card.getBoundingClientRect = () => ({ left: 100, top: 80, width: 180, height: 68, right: 280, bottom: 148 })
+  card.listeners.get('mouseenter')[0]()
+  const tip = harness.elements.find((node) => node.className === 'rm2-pet-tip')
+  assert.equal(tip.style.display, 'block')
+
+  // remove() 不会派发 mouseleave；旧实现会让 tip 保持 block，并在异步重排时飞到原点。
+  harness.send({ ...base, sessions: [] })
+  assert.equal(card.removed, true)
+  assert.equal(tip.style.display, 'none', '锚点卡片移除后浮层必须同步收起')
+})
+
+test('snapshot refresh neither renews the tooltip timeout nor survives a lost mouseleave', () => {
+  const harness = createHarness()
+  const snapshot = {
+    ...base,
+    sessions: [{
+      sessionId: 's1',
+      state: 'WORKING',
+      phase: 'output',
+      message: '正在输出回答哦',
+      detail: 'dsh-pet-remielle · 输出阶段',
+    }],
+  }
+  harness.send(snapshot)
+  const card = harness.card('正在输出回答哦')
+  card.matches = () => true
+  card.listeners.get('mouseenter')[0]()
+  const tip = harness.elements.find((node) => node.className === 'rm2-pet-tip')
+  const timerCount = harness.timerCount()
+  assert.equal(tip.style.display, 'block')
+
+  harness.send(snapshot)
+  assert.equal(harness.timerCount(), timerCount, '轮询刷新不得再建一个 20s 兜底计时器')
+  assert.equal(tip.style.display, 'block')
+
+  // 模拟透明窗/截屏工具吞掉 mouseleave：下一帧快照必须主动发现悬停已结束。
+  card.matches = () => false
+  harness.send(snapshot)
+  assert.equal(tip.style.display, 'none')
 })

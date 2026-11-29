@@ -135,7 +135,7 @@ test('plan review card renders with its own tooltip and opens without auto-appro
   assert.equal(card.className.includes('approval'), false)
   assert.equal(card.className.includes('plan-review'), false, 'plan-review 类名无样式消费，不得回归')
   // 这张卡所在会话就是当前会话：点击不会跳转，提示只说明它在这里。
-  assert.match(card.dataset.rm2Tip, /计划待审：推理面板改材质（就在这儿呢）/)
+  assert.match(card.dataset.rm2Tip, /计划待审：推理面板改材质（就在这儿呢~）/)
   harness.click(card)
   assert.deepEqual(harness.opened, ['plan'])
   assert.equal(harness.allowClicks.length, 0)
@@ -317,7 +317,7 @@ test('sidebar green-dot session (completed) is surfaced as a clickable completio
   })
   harness.send({ ...base, sessions: [] })
   // 补卡标题用 success 固定文案池（不泄漏会话首条用户消息原文 displayTitle）。
-  const completionTitles = ['这次任务搞定啦~', '这一轮顺利完成哦', '任务完成咯，干得漂亮']
+  const completionTitles = ['这一幕完美落幕，干得漂亮~', '任务完成啦，亲爱的共犯~', '好戏收场，结果还满意吗？']
   const card = harness.elements.find((node) => node.className === 'rm2-pet-bubble-title' && completionTitles.includes(node.textContent))
   assert.ok(card, 'missing sidebar completed completion card')
   const bubbleCard = card.parentNode.parentNode
@@ -344,7 +344,7 @@ test('subagent sessions never become synthesized completion cards, fork sessions
   const stackCount = backboard.children.find((node) => node.className === 'rm2-pet-bubble-stack-count')
   assert.equal(stackCount.textContent, '+1')
   // 顶层卡应是 updatedAt 最大的 forked（child 未被合成）；漏过滤时顶层会变成 child。
-  const completionTitles = ['这次任务搞定啦~', '这一轮顺利完成哦', '任务完成咯，干得漂亮']
+  const completionTitles = ['这一幕完美落幕，干得漂亮~', '任务完成啦，亲爱的共犯~', '好戏收场，结果还满意吗？']
   const topTitle = harness.elements.find(
     (node) => node.className === 'rm2-pet-bubble-title' && completionTitles.includes(node.textContent),
   )
@@ -379,7 +379,7 @@ test('bubble hover uses the default cursor and wheel flips pages instead of scal
   const pageDot = harness.elements.find((node) => node.className === 'rm2-bubble-dot')
   assert.equal(balanceBubble.title, '', 'balance bubble must not inherit dock title')
   assert.equal(pageDot.title, '', 'page-switch dot must not inherit dock title')
-  assert.equal(pageDot.dataset.rm2Tip, '点击看余额呀~')
+  assert.equal(pageDot.dataset.rm2Tip, '点一下看看余额？')
   harness.send({ ...base, sessions: [] })
   // 滚轮翻页：两个气泡容器都要接住 wheel（stopPropagation，不冒泡到 dock 缩放），
   // 且容器可命中（pointer-events:auto），卡片缝隙上的滚轮不再穿透。
@@ -414,19 +414,19 @@ test('page-switch dot overlay tip follows the page and restores the card tip', (
   const pageDot = harness.elements.find((node) => node.className === 'rm2-bubble-dot')
   const card = harness.card('正在输出回答哦')
   assert.equal(pageDot.title, '')
-  assert.equal(pageDot.dataset.rm2Tip, '点击看余额呀~')
+  assert.equal(pageDot.dataset.rm2Tip, '点一下看看余额？')
   const enter = pageDot.listeners.get('mouseenter')?.[0]
   const leave = pageDot.listeners.get('mouseleave')?.[0]
   assert.ok(enter && leave, 'missing switch-dot hover listeners')
   enter({ stopPropagation() {} })
   const tip = harness.elements.find((node) => node.className === 'rm2-pet-tip')
   assert.ok(tip, 'missing .rm2-pet-tip')
-  assert.equal(tip.textContent, '点击看余额呀~')
+  assert.equal(tip.textContent, '点一下看看余额？')
   leave({ relatedTarget: card })
-  assert.equal(tip.textContent, '点击跳到这里看一下~')
+  assert.equal(tip.textContent, '点一下跳过去看热闹吧~')
   leave({})
   assert.equal(tip.style.display, 'none')
   harness.click(pageDot)
-  assert.equal(pageDot.dataset.rm2Tip, '点击回状态呀~')
+  assert.equal(pageDot.dataset.rm2Tip, '点一下切回状态哦~')
   assert.equal(pageDot.title, '')
 })
