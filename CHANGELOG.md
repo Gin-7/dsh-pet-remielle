@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.8] — 未发布
+## [0.4.8] — 2026-12-07
 
 ### Changes
 - 兼容下限提高到 DSH > 0.2.0 后，删除设置页已不可能命中的旧令牌输入回落（受支持版本都提供 `ctx.remote.credentials`）：凭据中心不可用时只显示说明，不再把令牌写回插件配置；`/config` 也不再下发只服务该回落的 `platformTokenConfigured`。
