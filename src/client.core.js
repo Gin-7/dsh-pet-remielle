@@ -719,10 +719,18 @@ function subscribeAccountRefresh(ctx) {
   } catch (e) { remote = null }
   if (!remote || typeof remote.$on !== 'function') return undefined
   var disposers = []
-  var track = function (off) { if (typeof off === 'function') disposers.push(off) }
-  track(remote.$on('credentials/record-updated', refreshBalanceWidget))
-  track(remote.$on('deepseek-account/session-expired', refreshBalanceWidget))
-  track(remote.$on('deepseek-account/model-sign-in-required', refreshBalanceWidget))
+  // $on 在非交互 remote（interactions !== 'answer'）上会抛；单个事件失败只降级
+  // 为少一条订阅，不能让整个客户端插件挂载失败。
+  var track = function (name) {
+    try {
+      var off = remote.$on(name, refreshBalanceWidget)
+      if (typeof off === 'function') disposers.push(off)
+    } catch (e) { /* 该事件通道不可用 */ }
+  }
+  track('credentials/record-updated')
+  track('deepseek-account/session-expired')
+  track('deepseek-account/model-sign-in-required')
+  if (!disposers.length) return undefined
   return function () {
     while (disposers.length) {
       try { disposers.pop()() } catch (e) { /* 解绑失败不阻塞重载 */ }
@@ -1176,8 +1184,10 @@ function PetsSection(props) {
             : '记账靠余额差值累计，有误差，免令牌。'
         ),
         // 令牌配置（仅 token 模式且用量开启时显示）
-        v.usageMode === 'token'
-          ? credential && credential.available
+        v.usageMode === 'token' && v.showBubbleUsage === true
+          ? credential === null
+            ? React.createElement('p', { style: { margin: 0, opacity: 0.5, fontSize: 11 } }, '读取凭据状态…')
+            : credential.available
             ? React.createElement('div', { style: { display: 'grid', gap: 6 } },
                 React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
                   React.createElement('span', {
@@ -1205,7 +1215,7 @@ function PetsSection(props) {
                   }),
                   React.createElement('button', {
                     type: 'button', className: 'rm2-pet-btn rm2-pet-btn-primary', style: { fontSize: 12, padding: '3px 10px' },
-                    disabled: !config || credBusy || credential.writable === false || !String(credValue || '').trim(),
+                    disabled: !config || v.showBubbleUsage !== true || credBusy || credential.writable === false || !String(credValue || '').trim(),
                     onClick: saveCredential,
                   }, credBusy ? '保存中…' : '保存'),
                 ),
@@ -3550,6 +3560,11 @@ function mountPet(ctx) {
     // 否则插件禁用再启用（或 HMR）会累积连接、监听器与 detached DOM
     if (stream) { try { stream.close() } catch (e) { /* already closed */ } stream = null }
     if (unsubBalance) { try { unsubBalance() } catch (e) { /* ignore */ } unsubBalance = null }
+    // 账号刷新订阅只在 apply 里挂过 effect；DSH 0.2 停用不走 effect 清理，这里兜底。
+    releaseAccountRefresh()
+    // 悬停浮层：清掉兜底计时器并移除节点，避免禁用后浮层还挂到 20s。
+    try { hidePetTip() } catch (e) { /* ignore */ }
+    if (petTip && petTip.parentNode) petTip.remove()
     if (balanceWaitTimer) window.clearInterval(balanceWaitTimer)
     if (pulseFallbackTimer) window.clearTimeout(pulseFallbackTimer)
     if (updatePollTimer) window.clearInterval(updatePollTimer)
@@ -3639,17 +3654,34 @@ function registerSettingsSlots(ctx) {
 
 /** ---------- plugin entry ---------- */
 
+/**
+ * 账号刷新订阅的解绑函数。
+ *
+ * 只挂 ctx.effect 不够：DSH 0.2 停用插件时不调用 effect 清理钩子，监听器会活到
+ * 页面刷新，重新启用后又叠一套。这里同时存一份，交给 teardownPetClient 兜底。
+ */
+var accountRefreshOff = null
+
+/** 解绑账号刷新订阅（幂等）。teardownPetClient 与 ctx.effect 都会调它。 */
+function releaseAccountRefresh() {
+  var fn = accountRefreshOff
+  accountRefreshOff = null
+  if (typeof fn === 'function') {
+    try { fn() } catch (e) { /* 解绑失败不阻塞重载 */ }
+  }
+}
+
 function apply(ctx) {
   if (typeof document === 'undefined' || !document.body) return
   pluginCtx = ctx
 
   registerSettingsSlots(ctx)
   mountPet(ctx)
-  // 订阅挂到 effect 上，插件重载/停用时一并解绑。
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(function () { return subscribeAccountRefresh(ctx) }, 'dsh-pet-remielle: account refresh')
-  } else {
-    subscribeAccountRefresh(ctx)
+  var off = subscribeAccountRefresh(ctx)
+  accountRefreshOff = typeof off === 'function' ? off : null
+  // 正常路径注册到 effect；teardownPetClient 再兜一次（releaseAccountRefresh 幂等）。
+  if (typeof ctx.effect === 'function' && accountRefreshOff) {
+    ctx.effect(function () { return releaseAccountRefresh }, 'dsh-pet-remielle: account refresh')
   }
 }
 

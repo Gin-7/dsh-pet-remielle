@@ -18,7 +18,7 @@
 import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
 import { PetReducer, isSubagent } from './pet-reducer.js'
@@ -48,6 +48,11 @@ import { localHostOk } from './local-access.js'
 import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.js'
 
 const { compareSessions } = createRequire(import.meta.url)('./session-order.cjs')
+const {
+  isProcessAlive: isPetWindowPidAlive,
+  lockPathOf: petWindowLockPathOf,
+  readOccupantPid: readPetWindowOccupantPid,
+} = createRequire(import.meta.url)('./pet-window-paths.cjs')
 // 平台账户接口要求声明调用方身份（x-client-version），用插件自身版本即可。
 const { version: PET_VERSION } = createRequire(import.meta.url)('../package.json')
 
@@ -1166,7 +1171,15 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   let warnedMissingCredentials = false
   const ensurePlatformTokenMigrated = () => {
     if (platformTokenMigrated) return
-    if (!String(settings.get().platformToken || '').trim()) {
+    let legacy = ''
+    try {
+      legacy = String(settings.get().platformToken || '').trim()
+    } catch {
+      // 插件已停用/上下文失活：延迟重试没必要再跑，直接收尾。
+      platformTokenMigrated = true
+      return
+    }
+    if (!legacy) {
       platformTokenMigrated = true
       return
     }
@@ -1196,6 +1209,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   for (const delay of [1000, 4000, 10000]) {
     const timer = setTimeout(ensurePlatformTokenMigrated, delay)
     timer.unref?.()
+    // 停用插件后定时器不能继续跑：否则会对已失活的 settings 取配置。
+    if (typeof ctx.effect === 'function') ctx.effect(() => () => clearTimeout(timer))
   }
 
   const petsRoot = fileURLToPath(new URL('../assets/pets/', import.meta.url))
@@ -1896,6 +1911,15 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             if (desktop) {
               jsonResponse(res, 200, { ok: false, error: '桌面悬浮窗正在运行，请先关闭桌面模式再清理运行时或窗口数据' })
               return
+            }
+            // userData 目录是全机共享的：另一个 DSH 实例（例如同时开着 web 与桌面版）
+            // 的桌宠窗可能正用它。删之前看窗口锁里的 pid，活着的进程一律不动。
+            if (target === 'userData') {
+              const occupant = readPetWindowOccupantPid(petWindowLockPathOf(dirname(userDataDir)))
+              if (occupant !== null && occupant !== process.pid && isPetWindowPidAlive(occupant)) {
+                jsonResponse(res, 200, { ok: false, error: '另一个 DSH 实例的桌宠窗正在使用这个窗口数据目录，请先关闭它再清理' })
+                return
+              }
             }
             const result = await clearRuntime({ target, cacheDir, userDataDir })
             logger.info?.(`dsh-pet-remielle: runtime cleanup ${target} -> ${result.ok ? 'ok' : 'failed'}`)
