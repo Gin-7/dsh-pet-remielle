@@ -14,6 +14,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('petBridge', {
+  viewReady: () => ipcRenderer.send('pet-view-ready'),
   setClickThrough: (on) => ipcRenderer.send('set-click-through', Boolean(on)),
   onClickThroughChanged: (callback) => {
     const listener = (_event, on) => callback(Boolean(on))

@@ -388,6 +388,7 @@ export class PetReducer {
         this.#enterWait(record, {
           kind: 'approval',
           id: approvalId,
+          callId,
           payload: {
             phase: 'approval',
             stage: '等待确认',
@@ -445,6 +446,7 @@ export class PetReducer {
     const out = []
     for (const record of this.sessions.values()) {
       if ([PetState.IDLE, PetState.DISCONNECTED].includes(record.state)) continue
+      const approvals = record.waits.filter((wait) => wait.kind === 'approval')
       out.push({
         sessionId: record.id,
         state: record.state,
@@ -458,7 +460,9 @@ export class PetReducer {
         progress: record.progress,
         // Only an unresolved approval wait may render the actionable ✓.
         // Generic WAITING (ask_user_question) and ERROR must not inherit it.
-        approval: record.waits.some((wait) => wait.kind === 'approval'),
+        approval: approvals.length > 0,
+        approvalId: approvals.length === 1 ? approvals[0].id : undefined,
+        approvalCallId: approvals.length === 1 ? approvals[0].callId || undefined : undefined,
         // 计划审核是独立的用户决策门，不复用普通审批或普通提问字段。
         planReview: record.waits.some((wait) => wait.kind === 'plan-review'),
         // 等待用户回答（ask_user_question）单独暴露，供气泡排序置于审批之下、完成之上。

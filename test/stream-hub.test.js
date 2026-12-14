@@ -1,118 +1,67 @@
-/**
- * createStreamHub unit tests: subscriber bookkeeping, immediate first frame,
- * broadcast delivery, and close cleanup. The res object is stubbed to the
- * Node http.ServerResponse surface the hub uses.
- */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { createStreamHub } from '../src/index.js'
 
-function stubRes() {
-  const writes = []
-  let closed = false
-  const res = {
-    writes,
-    closed: () => closed,
-    write(chunk) {
-      writes.push(String(chunk))
-      return true
-    },
-    end() {
-      closed = true
-    },
-    on(event, fn) {
-      this.listeners ??= {}
-      this.listeners[event] = fn
-      return this
-    },
-  }
-  return res
+function stubRes(writable = true) {
+  return Object.assign(new EventEmitter(), {
+    writes: [],
+    writableLength: 0,
+    write(chunk) { this.writes.push(String(chunk)); return writable },
+    end() { this.closed = true },
+  })
 }
 
-function framesOf(res) {
-  return res.writes
-    .join('')
-    .split('\n\n')
-    .filter((chunk) => chunk.startsWith('data: '))
-    .map((chunk) => JSON.parse(chunk.slice(6)))
-}
-
-test('add sends the current snapshot immediately', () => {
-  const hub = createStreamHub({ serve: () => ({ state: 'IDLE', ts: 1 }) })
-  const res = stubRes()
-  hub.add(res)
-  const frames = framesOf(res)
-  assert.equal(frames.length, 1)
-  assert.equal(frames[0].state, 'IDLE')
-  assert.equal(frames[0].ts, 1)
-  assert.equal(hub.size, 1)
-  hub.close()
-})
-
-test('broadcast pushes the latest snapshot to every subscriber', () => {
-  let value = { state: 'IDLE' }
-  const hub = createStreamHub({ serve: () => value })
-  const a = stubRes()
-  const b = stubRes()
-  hub.add(a)
-  hub.add(b)
-  value = { state: 'WORKING', task: '写文档' }
-  hub.broadcast()
-  for (const res of [a, b]) {
-    const frames = framesOf(res)
-    assert.equal(frames.length, 2)
-    assert.equal(frames[1].state, 'WORKING')
-    assert.equal(frames[1].task, '写文档')
-  }
-  hub.close()
-})
-
-test('close ends every subscriber and stops delivery', () => {
-  const hub = createStreamHub({ serve: () => ({ state: 'IDLE' }) })
-  const res = stubRes()
-  hub.add(res)
-  hub.close()
-  assert.equal(res.closed(), true)
-  assert.equal(hub.size, 0)
-  // Broadcasting after close must not throw.
-  hub.broadcast()
-})
-
-test('subscriber removal on close event', () => {
-  const hub = createStreamHub({ serve: () => ({ state: 'IDLE' }) })
-  const res = stubRes()
-  hub.add(res)
-  assert.equal(hub.size, 1)
-  res.listeners?.close?.()
-  assert.equal(hub.size, 0)
-  hub.close()
-})
-
-test('webSize counts web subscribers only (pet window excluded)', () => {
-  const hub = createStreamHub({ serve: () => ({ state: 'IDLE' }) })
+test('subscriber limits and notifications distinguish browser and pet clients', (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] })
+  const counts = []
+  const hub = createStreamHub({
+    serve: () => ({ state: 'IDLE' }),
+    maxClients: 3,
+    maxClientsPerSource: 2,
+    onClientsChanged: () => counts.push([hub.size, hub.webSize]),
+  })
   const web = stubRes()
-  const pet = stubRes()
-  assert.equal(hub.webSize, 0)
-  hub.add(web)
-  assert.equal(hub.size, 1)
-  assert.equal(hub.webSize, 1)
-  hub.add(pet, { client: 'pet' })
-  assert.equal(hub.size, 2)
-  assert.equal(hub.webSize, 1, '桌宠窗不是网页端')
-  web.listeners?.close?.()
-  assert.equal(hub.webSize, 0)
+  const pet = { client: 'pet' }
+  assert.equal(hub.add(web), true)
+  const other = stubRes()
+  assert.equal(hub.add(other), true)
+  assert.equal(hub.add(stubRes()), false, '网页端达到上限')
+  assert.equal(hub.add(stubRes(), pet), true)
+  assert.equal(hub.add(stubRes(), pet), false, '总连接数达到上限')
+  context.mock.timers.tick(25_000)
+  assert.equal(web.writes.at(-1), ': ping\n\n')
+  web.emit('close')
+  assert.equal(hub.add(stubRes(), pet), true)
+  other.emit('close')
+  assert.equal(hub.add(stubRes(), pet), false, '桌宠端达到上限')
   hub.close()
+  assert.deepEqual(counts, [[1, 1], [2, 2], [3, 2], [2, 1], [3, 1], [2, 0], [0, 0]])
 })
 
-test('onClientsChanged fires on join, leave and close', () => {
-  let changes = 0
-  const hub = createStreamHub({ serve: () => ({ state: 'IDLE' }), onClientsChanged: () => { changes++ } })
-  const res = stubRes()
-  assert.equal(changes, 0)
-  hub.add(res)
-  assert.equal(changes, 1, '接入要通知一次：webClients 变了')
-  res.listeners?.close?.()
-  assert.equal(changes, 2, '断开也要通知')
+test('oversized frames and stalled subscribers are dropped while a draining subscriber recovers', (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let snapshot = { message: 'x'.repeat(65) }
+  const hub = createStreamHub({
+    serve: () => snapshot,
+    maxBufferedBytes: 64,
+    slowClientTimeoutMs: 5,
+  })
+  const large = stubRes()
+  const slow = stubRes(false)
+  assert.equal(hub.add(large), false)
+  assert.equal(large.closed, true)
+  snapshot = { state: 'IDLE' }
+  assert.equal(hub.add(slow), true)
+  const recovering = stubRes(false)
+  assert.equal(hub.add(recovering), true)
+  hub.broadcast()
+  recovering.emit('drain')
+  context.mock.timers.tick(5)
+  assert.equal(slow.closed, true)
+  assert.equal(hub.size, 1)
+  recovering.write = () => { throw new Error('disconnected') }
+  assert.equal(hub.notify({ kind: 'session-action' }), 0)
+  assert.equal(hub.size, 0)
   hub.close()
-  assert.equal(changes, 3)
 })

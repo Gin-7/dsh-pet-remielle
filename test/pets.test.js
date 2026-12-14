@@ -1,211 +1,65 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  PET_MOODS,
-  buildRegistry,
-  isValidMood,
-  isValidPetId,
-  parseAssetPath,
-  parsePetManifest,
-  resolveActive,
-  upsertPet,
-} from '../src/pets.js'
+import { buildRegistry, isValidMood, parseAssetPath, parsePetManifest, upsertPet } from '../src/pets.js'
+import { PETS_ENDPOINT, STATE_ENDPOINT } from '../src/index.js'
+import { invoke, startHost } from './helpers/host.mjs'
 
-const ASSET_PREFIX = '/plugins/dsh-pet-remielle/assets'
+const gifs = ['01.gif', '02.gif', '03.gif', '04.gif', '05.gif', '06.gif']
 
-const fullGifs = PET_MOODS.map((mood) => `${mood}.gif`)
+test('a newly discovered pet becomes selectable only after it is enabled', () => {
+  const directories = [
+    { id: 'remielle', gifs, manifest: parsePetManifest('bad json') },
+    { id: 'pet-2', gifs, manifest: parsePetManifest('{"pics":15}') },
+    { id: '../outside', gifs },
+    { id: 'incomplete', gifs: [...gifs.slice(0, 5), '07.gif'] },
+  ]
+  const config = [{ id: 'remielle', enabled: true }]
+  const initial = buildRegistry(directories, config, 'pet-2')
+  assert.deepEqual(initial.pets.map((pet) => pet.id), ['remielle', 'pet-2', 'incomplete'])
+  assert.equal(initial.pets[2].complete, false)
+  assert.equal(initial.pets[0].pics, 0)
+  assert.equal(initial.pets[1].enabled, false)
+  assert.equal(initial.activePetId, 'remielle')
 
-function discovered(entries) {
-  return entries.map(([id, gifs]) => ({ id, gifs, manifest: { pics: 0 } }))
-}
+  const enabled = upsertPet(config, { id: 'pet-2', name: '小蕾米', enabled: true })
+  const selected = buildRegistry(directories, enabled, 'pet-2')
+  assert.equal(selected.activePetId, 'pet-2')
+  assert.partialDeepStrictEqual(selected.pets[1], { name: '小蕾米', pics: 15, complete: true })
+})
 
-test('isValidPetId accepts safe directory names', () => {
-  for (const id of ['remielle', 'pet-2', 'A_b', 'a1', '1', 'x'.repeat(64)]) {
-    assert.equal(isValidPetId(id), true, `expected ${id} to be valid`)
+test('disabling the last installed pet hides it in state until it is enabled again', async (context) => {
+  const config = { activePetId: 'missing', pets: ['missing', 'remielle'].map(id => ({ id, enabled: true })) }
+  const scope = { get: () => config, update: patch => Object.assign(config, patch), watch: () => () => {} }
+  const { routes } = startHost(context, { settings: { register: () => scope } })
+  const registry = routes.get(PETS_ENDPOINT)
+  const list = await invoke(registry, 'GET', undefined, { url: PETS_ENDPOINT })
+  assert.equal(list.body.activePetId, 'remielle')
+  assert.equal(list.body.pets.find(pet => pet.id === 'missing').available, false)
+  assert.equal((await invoke(registry, 'GET', undefined, { url: PETS_ENDPOINT + '/missing' })).status, 404)
+  assert.equal((await invoke(registry, 'POST', {})).status, 405)
+  const edit = (id, patch) => invoke(registry, 'PATCH', patch, { url: `${PETS_ENDPOINT}/${id}` })
+  assert.equal((await invoke(registry, 'PATCH', { enabled: false }, { url: PETS_ENDPOINT })).status, 404)
+  assert.equal((await edit('bad%2Fid', { enabled: true })).status, 404)
+  assert.equal((await edit('remielle', { unknown: true })).status, 400)
+  assert.equal((await edit('remielle', { enabled: false })).body.activePetId, null)
+  assert.equal((await invoke(routes.get(STATE_ENDPOINT))).body.petId, undefined)
+  const restored = await edit('remielle', { enabled: true, active: true })
+  assert.equal(restored.body.activePetId, 'remielle')
+  assert.equal((await invoke(routes.get(STATE_ENDPOINT))).body.petId, 'remielle')
+})
+
+test('asset routes accept stickers and numbered artwork only under a safe pet directory', () => {
+  const prefix = '/plugins/dsh-pet-remielle/assets'
+  const asset = (path) => parseAssetPath(`${prefix}/${path}`, prefix)
+  assert.deepEqual(asset('pet-2/07.gif'), { petId: 'pet-2', kind: 'gif', mood: '07' })
+  assert.equal(isValidMood('07'), false)
+  assert.deepEqual(asset('pet_2/pics/3.png'), { petId: 'pet_2', kind: 'pic', index: 3 })
+  assert.throws(() => upsertPet([], { id: '../outside' }), /invalid pet id/)
+  assert.equal(parseAssetPath(`${prefix}-other/pet/01.gif`, prefix), null)
+  for (const path of [
+    '../01.gif', '..%2Foutside/01.gif', '..\\outside/01.gif', '.hidden/01.gif', 'pet/../01.gif',
+    'pet/01.png', 'pet/1.gif', 'pet/01.gif/extra', 'pet/pics/0.png', 'pet/pics/1.png/extra',
+  ]) {
+    assert.equal(asset(path), null, path)
   }
-})
-
-test('isValidPetId rejects traversal and unsafe names', () => {
-  for (const id of ['', '..', '../x', 'a/b', 'a\\b', '.hidden', 'a b', '宠物', 'a.b', '-lead', '_lead']) {
-    assert.equal(isValidPetId(id), false, `expected ${JSON.stringify(id)} to be invalid`)
-  }
-})
-
-test('isValidMood accepts the six sticker slots only', () => {
-  for (const mood of PET_MOODS) assert.equal(isValidMood(mood), true)
-  for (const mood of ['00', '07', '', '01.gif']) assert.equal(isValidMood(mood), false)
-})
-
-test('upsertPet appends unknown ids and updates known ones in place', () => {
-  const base = [{ id: 'remielle', name: '蕾米埃尔', enabled: true }]
-  const added = upsertPet(base, { id: 'cirno', name: '琪露诺' })
-  assert.deepEqual(added.map((p) => p.id), ['remielle', 'cirno'])
-  assert.equal(added[1].enabled, undefined)
-
-  const updated = upsertPet(base, { id: 'remielle', name: '蕾米', enabled: false })
-  assert.equal(updated.length, 1)
-  assert.equal(updated[0].name, '蕾米')
-  assert.equal(updated[0].enabled, false)
-  assert.equal(base[0].name, '蕾米埃尔') // immutable
-
-  assert.throws(() => upsertPet(base, { id: '../evil' }), /invalid pet id/)
-})
-
-test('buildRegistry merges discovered dirs with configured pets', () => {
-  const view = buildRegistry(
-    discovered([
-      ['remielle', fullGifs],
-      ['cirno', fullGifs],
-      ['koishi', ['01.gif', '02.gif']], // incomplete
-    ]),
-    [
-      { id: 'remielle', name: '蕾米埃尔', enabled: true },
-      { id: 'koishi', name: '古明地恋', enabled: true },
-    ],
-    'remielle',
-  )
-  assert.equal(view.activePetId, 'remielle')
-  assert.deepEqual(view.pets.map((p) => p.id), ['remielle', 'cirno', 'koishi'])
-
-  const remielle = view.pets[0]
-  assert.equal(remielle.name, '蕾米埃尔')
-  assert.equal(remielle.enabled, true)
-  assert.equal(remielle.complete, true)
-  assert.equal(remielle.available, true)
-
-  // Unconfigured dir: disabled until the user flips it on.
-  const cirno = view.pets[1]
-  assert.equal(cirno.name, 'cirno')
-  assert.equal(cirno.enabled, false)
-  assert.equal(cirno.complete, true)
-
-  // Incomplete dir is detected even when enabled.
-  const koishi = view.pets[2]
-  assert.equal(koishi.enabled, true)
-  assert.equal(koishi.complete, false)
-  assert.equal(koishi.gifCount, 2)
-})
-
-test('buildRegistry keeps configured pets whose dir vanished, marked unavailable', () => {
-  const view = buildRegistry(
-    discovered([['remielle', fullGifs]]),
-    [
-      { id: 'remielle', name: '蕾米埃尔', enabled: true },
-      { id: 'cirno', name: '琪露诺', enabled: true },
-    ],
-    'remielle',
-  )
-  assert.deepEqual(view.pets.map((p) => p.id), ['remielle', 'cirno'])
-  assert.equal(view.pets[1].available, false)
-  assert.equal(view.pets[1].complete, false)
-  assert.equal(view.pets[1].enabled, true)
-})
-
-test('buildRegistry ignores unsafe directory names', () => {
-  const view = buildRegistry(
-    discovered([
-      ['remielle', fullGifs],
-      ['../evil', fullGifs],
-    ]),
-    [],
-    'remielle',
-  )
-  assert.deepEqual(view.pets.map((p) => p.id), ['remielle'])
-})
-
-test('resolveActive prefers the persisted active pet', () => {
-  const pets = [
-    { id: 'a', enabled: true, available: true, complete: true },
-    { id: 'b', enabled: true, available: true, complete: true },
-  ]
-  assert.equal(resolveActive(pets, 'b'), 'b')
-})
-
-test('resolveActive skips disabled and incomplete pets', () => {
-  const pets = [
-    { id: 'a', enabled: true, available: true, complete: false },
-    { id: 'b', enabled: false, available: true, complete: true },
-    { id: 'c', enabled: true, available: true, complete: true },
-  ]
-  assert.equal(resolveActive(pets, 'a'), 'c')
-})
-
-test('resolveActive returns null when nothing is showable (hide, no default fallback)', () => {
-  const pets = [
-    { id: 'a', enabled: false, available: true, complete: true },
-    { id: 'b', enabled: true, available: true, complete: false },
-  ]
-  // 回落 DEFAULT_PET_ID 会把用户刚禁用的宠物原样画回来（issue #34：
-  // 宠物列表开关不生效）——必须返回 null，由客户端整体隐藏。
-  assert.equal(resolveActive(pets, 'a'), null)
-  assert.equal(resolveActive(pets, 'missing-id'), null)
-  assert.equal(resolveActive([], 'a'), null)
-})
-
-test('parseAssetPath accepts well-formed pet assets', () => {
-  assert.deepEqual(parseAssetPath(`${ASSET_PREFIX}/remielle/01.gif`, ASSET_PREFIX), {
-    petId: 'remielle',
-    kind: 'gif',
-    mood: '01',
-  })
-  assert.deepEqual(parseAssetPath(`${ASSET_PREFIX}/pet-2/06.gif`, ASSET_PREFIX), {
-    petId: 'pet-2',
-    kind: 'gif',
-    mood: '06',
-  })
-  // Extra sticker slots beyond the six required moods are valid asset paths.
-  assert.deepEqual(parseAssetPath(`${ASSET_PREFIX}/remielle/07.gif`, ASSET_PREFIX), {
-    petId: 'remielle',
-    kind: 'gif',
-    mood: '07',
-  })
-  // Pic artwork: /pics/<n>.png
-  assert.deepEqual(parseAssetPath(`${ASSET_PREFIX}/xiaoleimi/pics/3.png`, ASSET_PREFIX), {
-    petId: 'xiaoleimi',
-    kind: 'pic',
-    index: 3,
-  })
-})
-
-test('parseAssetPath rejects traversal, foreign files, and stray prefixes', () => {
-  const bad = [
-    `${ASSET_PREFIX}/..%2F..%2Fetc/passwd`,
-    `${ASSET_PREFIX}/../x/01.gif`,
-    `${ASSET_PREFIX}/remielle/../01.gif`,
-    `${ASSET_PREFIX}/remielle/01.png`,
-    `${ASSET_PREFIX}/remielle/01`,
-    `${ASSET_PREFIX}/remielle/0.gif`,
-    `${ASSET_PREFIX}/remielle/01.GIF`,
-    `${ASSET_PREFIX}/remielle/pics/0.png`,
-    `${ASSET_PREFIX}/remielle/pics/-1.png`,
-    `${ASSET_PREFIX}/remielle/pics/abc.png`,
-    `${ASSET_PREFIX}/remielle/pics/01.png/extra`,
-    `${ASSET_PREFIX}/remielle`,
-    `/plugins/dsh-pet-remielle/state`,
-    `${ASSET_PREFIX}/remielle/01.gif/extra`,
-  ]
-  for (const pathname of bad) {
-    assert.equal(parseAssetPath(pathname, ASSET_PREFIX), null, `expected ${pathname} to be rejected`)
-  }
-  assert.equal(parseAssetPath('', ASSET_PREFIX), null)
-  assert.equal(parseAssetPath(null, ASSET_PREFIX), null)
-})
-
-test('parsePetManifest extracts pics count, tolerates garbage', () => {
-  const parsed = parsePetManifest(JSON.stringify({
-    pics: 15,
-    extra: 'ignored',
-  }))
-  assert.equal(parsed.pics, 15)
-  assert.equal(parsePetManifest('not json').pics, 0)
-  assert.equal(parsePetManifest(undefined).pics, 0)
-})
-
-test('buildRegistry carries pics from the manifest', () => {
-  const registry = buildRegistry([
-    { id: 'xiaoleimi', gifs: [...fullGifs, '07.gif'], manifest: { pics: 15 } },
-  ], [{ id: 'xiaoleimi', name: '小蕾米', enabled: true }], 'xiaoleimi')
-  assert.equal(registry.activePetId, 'xiaoleimi')
-  const pet = registry.pets[0]
-  assert.equal(pet.pics, 15)
 })

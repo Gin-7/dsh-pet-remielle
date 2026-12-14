@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
 import { PetReducer, isSubagent } from './pet-reducer.js'
 import { PetMessageKind, PetState, createMessage } from './protocol.js'
-import { DesktopWindow } from './desktop-window.js'
+import { DesktopWindow, openBrowser, resolveBackend, windowsStartupFallback } from './desktop-window.js'
 import { electronArtifact, ensureElectronRuntime, isUsableElectronRoot, missingRuntimeFiles, runtimeCacheDir } from './electron-fetch.mjs'
 import { clearRuntime, runtimeInfo, userDataDirOf } from './runtime-info.js'
 import {
@@ -48,6 +48,7 @@ import { localHostOk } from './local-access.js'
 import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.js'
 
 const { compareSessions } = createRequire(import.meta.url)('./session-order.cjs')
+const { DESKTOP_ORIGIN, OPEN_WEB_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
 const {
   isProcessAlive: isPetWindowPidAlive,
   lockPathOf: petWindowLockPathOf,
@@ -74,6 +75,14 @@ export const DESKTOP_READY_TIMEOUT_MS = 6000
 export const PLUGIN_KEY = 'dsh-pet-remielle'
 export const BALANCE_ENDPOINT = '/plugins/dsh-pet-remielle/balance'
 export const RUNTIME_ENDPOINT = '/plugins/dsh-pet-remielle/runtime'
+
+export function dispatchDesktopRoute(routes, req, res) {
+  const path = req.url.split('?')[0]
+  const key = [ASSETS_PREFIX, DESKTOP_ENDPOINT].find(prefix => path.startsWith(`${prefix}/`)) ?? path
+  const handler = routes.get(key)
+  if (!handler) return res.writeHead(404).end()
+  return handler(req, res)
+}
 
 const petEntry = Schema.object({
   id: Schema.string().required().pattern(PET_ID_RE).description('宠物 id（assets/pets/<id> 目录名）'),
@@ -233,10 +242,10 @@ export function createSettingsScope(ctx, config = {}, eventCtx = ctx) {
   return {
     get,
     watch(listener) {
-      return eventCtx.on('loader/volatile-update', () => listener(get()))
+      return eventCtx.on('loader/volatile-update', () => listener(get()), { global: true })
     },
     update(patch) {
-      return forms.update(PLUGIN_KEY, patch)
+      return forms.update(name, patch)
     },
   }
 }
@@ -260,7 +269,7 @@ function jsonResponse(res, status, body) {
  * 客户端仍被拒，带副作用的更新端点另用严格回环（见 self-update.js）。
  */
 function localOnly(req, res) {
-  if (localHostOk(req, { allowLocalAddress: true })) return true
+  if (isDesktopRequest(req) || localHostOk(req, { allowLocalAddress: true })) return true
   jsonResponse(res, 403, { error: 'local access only' })
   return false
 }
@@ -305,6 +314,9 @@ export function createConfigHandler(settings) {
     try {
       const value = await readJsonBody(req)
       if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error('patch contains an unknown setting')
+      if (isDesktopRequest(req) && Object.hasOwn(value, 'platformToken')) {
+        throw new Error('desktop channel cannot edit credentials')
+      }
       await settings.update(value)
       jsonResponse(res, 200, clientConfig(settings.get()))
     } catch (error) {
@@ -368,7 +380,7 @@ export function streamClientOf(reqUrl) {
   }
 }
 
-export function createSessionOpenHandler({ notify, onUndelivered }) {
+export function createSessionOpenHandler({ notify, onUndelivered, isKnownSession, isApprovalPending }) {
   return async (req, res) => {
     if (!localOnly(req, res)) return
     if (req.method !== 'POST') {
@@ -379,22 +391,25 @@ export function createSessionOpenHandler({ notify, onUndelivered }) {
       const body = await readJsonBody(req)
       const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
       if (!sessionId) throw new Error('sessionId must be a non-empty string')
+      if (isKnownSession && !isKnownSession(sessionId)) {
+        jsonResponse(res, 403, { ok: false, error: 'unknown or expired session' })
+        return
+      }
+      if (body.approve === true && isApprovalPending && !isApprovalPending(sessionId, body.approvalId)) {
+        jsonResponse(res, 409, { ok: false, error: 'session approval is no longer pending' })
+        return
+      }
       const action = {
         protocolVersion: 1,
         kind: 'session-action',
         sessionId,
         approve: body.approve === true,
+        ...(body.approve === true ? { approvalId: body.approvalId } : {}),
         // 完成卡点击：网页端需要 completed 决定是否顺带 ack
         completed: body.completed === true,
       }
-      // delivered=false：当前没有任何网页客户端订阅 SSE，桌面“允许一次”的
-      // 广播无人接收——调用方可以此区分成功与静默丢失。
       const delivered = notify(action) > 0
-      // 没人在线：暂存最新一条，下一个 SSE 订阅者握手时重放（拉起兜底）。
-      // approve:true 不暂存——审批动作时效性强，网页长时间离线后重连时
-      // 自动批准可能已过时的请求，风险大于收益；宁可不重放（桌面端可重新
-      // 发起），也不延迟执行。跳转类（approve:false）无此风险，照常暂存。
-      if (!delivered && !action.approve && typeof onUndelivered === 'function') onUndelivered(action)
+      if (!delivered && !action.approve) onUndelivered?.(action)
       jsonResponse(res, 200, { ok: true, delivered })
     } catch (error) {
       jsonResponse(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -943,37 +958,85 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
  * clients as delivered — otherwise a running desktop window would make
  * every session-action look delivered and starve the pending-action replay.
  */
-export function createStreamHub({ serve, onClientsChanged }) {
+export function createStreamHub({
+  serve,
+  onClientsChanged,
+  maxClients = 64,
+  maxClientsPerSource = 8,
+  maxBufferedBytes = 64 * 1024,
+  slowClientTimeoutMs = 5000,
+}) {
   const clients = new Map() // res -> { client: 'pet' | 'web' }
   // 订阅者集合变化（接入/断开/失败清理）时通知调用方：快照里的 webClients 就来自这里，
   // 没有它的话「有没有网页开着」得等下一次广播才知道（待机气泡、自动已读都要用它）。
   const notifyClientsChanged = typeof onClientsChanged === 'function' ? onClientsChanged : () => {}
   const drop = (res) => {
-    if (!clients.delete(res)) return
+    const meta = clients.get(res)
+    if (!meta) return
+    if (meta.slowTimer) clearTimeout(meta.slowTimer)
+    clients.delete(res)
+    try {
+      res.end?.()
+    } catch {
+      /* already closed */
+    }
     notifyClientsChanged()
   }
-  const send = (res, payload) => {
+  const sourceCount = (client) => {
+    let count = 0
+    for (const meta of clients.values()) if (meta.client === client) count++
+    return count
+  }
+  const writeFrame = (res, frame) => {
+    const meta = clients.get(res)
+    if (!meta) return false
+    const bytes = Buffer.byteLength(frame)
+    if (bytes > maxBufferedBytes || Number(res.writableLength) > maxBufferedBytes) {
+      drop(res)
+      return false
+    }
     try {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`)
+      const ok = res.write(frame)
+      if (Number(res.writableLength) > maxBufferedBytes) {
+        drop(res)
+        return false
+      }
+      if (!ok && !meta.slowTimer) {
+        meta.slowTimer = setTimeout(() => drop(res), slowClientTimeoutMs)
+        meta.slowTimer.unref?.()
+        res.once?.('drain', () => {
+          if (meta.slowTimer) {
+            clearTimeout(meta.slowTimer)
+            meta.slowTimer = null
+          }
+        })
+      }
+      return true
     } catch {
       drop(res)
+      return false
     }
+  }
+  const send = (res, payload) => {
+    return writeFrame(res, `data: ${JSON.stringify(payload)}\n\n`)
   }
   const heartbeat = setInterval(() => {
     for (const res of [...clients.keys()]) {
-      try {
-        res.write(': ping\n\n')
-      } catch {
-        drop(res)
-      }
+      writeFrame(res, ': ping\n\n')
     }
   }, 25000)
   heartbeat.unref?.()
   return {
+    accepts({ client } = {}) {
+      const source = client === 'pet' ? 'pet' : 'web'
+      return clients.size < maxClients && sourceCount(source) < maxClientsPerSource
+    },
     add(res, { client } = {}) {
-      clients.set(res, { client: client === 'pet' ? 'pet' : 'web' })
+      const source = client === 'pet' ? 'pet' : 'web'
+      if (!this.accepts({ client: source })) return false
+      clients.set(res, { client: source, slowTimer: null })
       try {
-        res.write('retry: 3000\n\n')
+        writeFrame(res, 'retry: 3000\n\n')
         send(res, serve())
       } catch {
         drop(res)
@@ -981,26 +1044,20 @@ export function createStreamHub({ serve, onClientsChanged }) {
       res.on?.('close', () => drop(res))
       res.on?.('error', () => drop(res))
       notifyClientsChanged()
+      return clients.has(res)
     },
     broadcast() {
       const payload = serve()
       for (const res of [...clients.keys()]) send(res, payload)
     },
-    /**
-     * Push an arbitrary message (e.g. download progress / session-action) to
-     * every client. Returns the number of WEB clients reached — pet-window
-     * subscribers still receive the frame (their page ignores kind frames)
-     * but never count as delivered.
-     */
+    send(res, payload) {
+      return send(res, payload)
+    },
     notify(payload) {
       let delivered = 0
       for (const [res, meta] of [...clients]) {
-        try {
-          res.write(`data: ${JSON.stringify(payload)}\n\n`)
-          if (meta.client !== 'pet') delivered++
-        } catch {
-          drop(res)
-        }
+        if (payload.kind === 'session-action' && meta.client === 'pet') continue
+        if (writeFrame(res, `data: ${JSON.stringify(payload)}\n\n`) && meta.client !== 'pet') delivered++
       }
       return delivered
     },
@@ -1015,7 +1072,8 @@ export function createStreamHub({ serve, onClientsChanged }) {
     },
     close() {
       clearInterval(heartbeat)
-      for (const res of [...clients.keys()]) {
+      for (const [res, meta] of [...clients]) {
+        if (meta.slowTimer) clearTimeout(meta.slowTimer)
         try {
           res.end()
         } catch {
@@ -1066,7 +1124,6 @@ export function listenerOrigin(httpCtx, port) {
 /**
  * 宿主对外广告的应用 URL：优先 `webApp.getAdvertisedUrl()`（0.2.1 新增，
  * 已含 `--public-url`，无则回落到监听地址），供「在浏览器打开 DSH」使用。
- * 注意它与监听 origin 不是一回事：桌面窗加载 pet-view 必须走监听地址。
  * @param httpCtx - 宿主上下文。
  * @param fallback - 无 webApp 服务时的回落值。
  */
@@ -1427,10 +1484,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   const syncAnswerable = (session) => {
     if (reducer.includeSubagents !== true && isSubagent(session)) return []
     const projections = hostService(eventCtx, 'sessionProjections') ?? hostService(ctx, 'sessionProjections')
-    if (!projections || typeof projections.snapshot !== 'function') return []
+    const read = projections?.getProjections ?? projections?.snapshot
+    if (typeof read !== 'function') return []
     let active
     try {
-      active = projections.snapshot(session, ['userQuestions'])?.values?.userQuestions?.active
+      active = read.call(projections, session, ['userQuestions'])?.values?.userQuestions?.active
     } catch { return [] }
     const continued = Array.isArray(active) ? active.filter((entry) => entry?.state === 'continued') : []
     return reducer.syncAnswerable(session, continued)
@@ -1456,7 +1514,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     // 失败发生时人已经在这个对话里：当场已读，不进粉圈提醒。
     if (currentFailed) outgoing.push(...reducer.dismissError(sessionId))
     for (const message of outgoing) onMessage(message)
-    if (outgoing.length || currentFailed || eventType === 'session/title') hub.broadcast()
+    if (outgoing.length || currentFailed || eventType === 'session/title'
+      || eventType === 'approval/asked' || eventType === 'approval/decided') hub.broadcast()
   }, { global: true })
   const offDisposed = eventCtx.on('session/disposed', (session) => {
     dropCompletion(session)
@@ -1465,6 +1524,13 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       onMessage(message)
       hub.broadcast()
     }
+  }, { global: true })
+  const offStream = eventCtx.on('agent/assistant-stream', ({ agent, frame }) => {
+    if (frame?.type !== 'chunk' || !agent?.session) return
+    watchdog.feed(completionSessionIdOf(agent.session))
+    const outgoing = reducer.handle(agent.session, { type: 'assistant/chunk', data: { chunk: frame.chunk } })
+    for (const message of outgoing) onMessage(message)
+    if (outgoing.length) hub.broadcast()
   }, { global: true })
 
   // Turn 悬挂看门狗：GUI 强杀会话时 DSH 不向 live 总线补发 turn/end（仅
@@ -1517,11 +1583,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   void refreshRegistry()
 
   if (typeof ctx.inject === 'function') {
-    // 只注入 webServer。写上 connection 会让整个回调（内含全部 21 条路由注册）
-    // 在没有该服务的宿主上不执行，插件静默全瘫——见下方 dshWebUrl 的说明。
     ctx.inject(['webServer'], (httpCtx) => {
       // ---- desktop pet window (transparent always-on-top Electron) ----
       let desktop = undefined
+      let desktopDisposed = false
+      const desktopRoutes = new Map()
       // 桌面窗可见性握手：进程启动 ≠ 用户看得见。desktopActive 只在窗口主进程
       // POST /desktop/ready 后才置位；超时未回报则放弃本次启动、保留页面宠物，
       // 避免「网页宠物已隐藏、透明窗又永远不显示」的双端皆无。
@@ -1559,61 +1625,68 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           hub.broadcast()
         }
       }
-      // origin 惰性求值：webServer 可能还没完成 listen（getOrigin 会 throw、port 也
-      // 未定义）。只在真正建窗时取；取不到就明确放弃本次启动，不拿坏 URL 去 loadURL。
       const localOrigin = () => listenerOrigin(httpCtx, httpCtx.webServer.port)
-      const desktopUrl = () => {
-        const base = localOrigin()
-        return base ? `${base}${PET_VIEW_ENDPOINT}` : ''
-      }
-      // Web 壳根路径自 0.1.2 起要带进程 token（当前支持 DSH > 0.2.0），走 connection 的
-      // authenticatedUrl。connection 是**可选依赖**：上一版把它写进
-      // ctx.inject(['webServer', 'connection'])，而 cordis 的 inject 要所有服务
-      // 都可用才执行回调——这一整个块里包着全部 21 条 webServer.register，于是
-      // 宿主一旦没有 connection 服务，插件不是某个端点坏，而是整条路由表都不
-      // 注册，且没有任何报错。commit 的本意只是让 desktop url 带 token，不该
-      // gate 整张表，故这里改回只注入 webServer，connection 走 get() 取。
-      // 同时保留容错：authenticatedUrl 抛错时回落裸 origin，别让一次取 URL
-      // 的异常把整个桌面窗启动流程带走。
-      //
-      // 基址优先用宿主广告的 URL（webApp.getAdvertisedUrl，含 --public-url）：
-      // 「在浏览器打开 DSH」要打开的正是这个地址；桌面窗自己加载 pet-view 则
-      // 必须用监听 origin，两者不可混用。
-      const dshWebUrl = () => {
-        const base = advertisedOrigin(httpCtx, localOrigin())
-        if (!base) return ''
+      const openDshPage = async (res) => {
         try {
-          const connection = httpCtx.get('connection')
-          return typeof connection?.authenticatedUrl === 'function'
-            ? connection.authenticatedUrl(base)
-            : base
-        } catch (error) {
-          logger.warn?.(`dsh-pet-remielle: dshWebUrl() 失败，回落 ${base}（${String(error)}）`)
-          return base
+          const base = new URL(advertisedOrigin(httpCtx, localOrigin()))
+          const entries = []
+          httpCtx.emit(httpCtx.webServer, 'webserver/entry-url', base.href, entries)
+          const entry = entries.find((candidate) => candidate.open)
+          const connection = hostService(httpCtx, 'connection')
+          const url = new URL(entry?.url ?? connection?.authenticatedUrl?.(base.href) ?? base.href)
+          if (!['http:', 'https:'].includes(url.protocol) || url.origin !== base.origin) throw new Error()
+          await openBrowser(url.href)
+          res.writeHead(204).end()
+        } catch {
+          logger.warn?.('dsh-pet-remielle: 无法打开 DSH 网页，请从宿主的登录入口打开')
+          res.writeHead(503).end()
         }
       }
-      // 下游 DSH Desktop 构建（issue #24 报告的 `forbidden`）曾被判定为
-      // `desktopBrowserAccess` 渲染进程准入。核对结论：公开 DSH 树（含
-      // 0.2.1-rc.2 全部 tag、全部分支与 git 历史）都没有这个服务；公开 Desktop
-      // 的转发层 web-document.ts 反而会删掉 Origin/Sec-Fetch-Site 并注入宿主
-      // cookie，本插件的回环 + Host 同源守卫因此直接放行。此处保留可选探测仅为
-      // 兼容私有/下游 Desktop 构建：拿到 rendererHeader 就交给窗口进程自注入，
-      // 普通宿主 get 返回 undefined 即跳过。
-      let desktopRendererHeader = null
-      try {
-        const access = httpCtx.get('desktopBrowserAccess')
-        if (access?.rendererHeader?.name && access?.rendererHeader?.value) {
-          desktopRendererHeader = { name: access.rendererHeader.name, value: access.rendererHeader.value }
-        }
-      } catch { /* 无此服务（普通 web 宿主） */ }
-      const onDesktopExit = (owner) => {
+      let fallbackBackend = null
+      const desktopCacheDir = () => fallbackBackend ? dirname(fallbackBackend.command) : runtimeCacheDir()
+      const onDesktopExit = (owner, code, allowFetch) => {
         // stop() 先清空旧实例的 child，但旧 Electron 的 exit 事件可能迟到；
         // 只有仍然挂在宿主 desktop 引用上的实例才能清理当前窗口。
         if (desktop !== owner) return
+        const retry = !desktopDisposed && !desktopReadyReported && !fallbackBackend
+          && windowsStartupFallback(owner.backend, code)
         clearDesktopReadyTimer()
         desktopReadyReported = false
         desktop = undefined
         if (desktopActive) { desktopActive = false; hub.broadcast() }
+        if (retry) {
+          fallbackBackend = retry
+          logger.warn?.('dsh-pet-remielle: Electron 启动时退出 (0x80000003)，改用 Windows 默认缓存')
+          startDesktop(allowFetch)
+        }
+      }
+      const spawnWindow = (backend, allowFetch) => {
+        let channel
+        try {
+          const window = new DesktopWindow({
+            url: `${DESKTOP_ORIGIN}${PET_VIEW_ENDPOINT}`, backend,
+            logger, onExit: (owner, code) => onDesktopExit(owner, code, allowFetch),
+            posX: settings.get().desktopX, posY: settings.get().desktopY,
+          })
+          channel = openDesktopChannel((req, res) => {
+            if (desktop !== window) return res.writeHead(404).end()
+            if (req.url === OPEN_WEB_PATH) return openDshPage(res)
+            return dispatchDesktopRoute(desktopRoutes, req, res)
+          }, logger)
+          window.channel = channel
+          desktop = window
+          void channel.ready.then(() => {
+            if (desktop !== window) return
+            window.start()
+            armDesktopReady()
+          }).catch((error) => {
+            logger.error?.(`dsh-pet-remielle: 启动桌面窗失败：${String(error)}`)
+            if (desktop === window) stopDesktop('start-failed')
+          })
+        } catch (error) {
+          channel?.close()
+          logger.error?.(`dsh-pet-remielle: 创建桌面窗失败：${String(error)}`)
+        }
       }
       // 升级兼容：旧版把 Electron 下载在插件包内 vendor/，而自更新会清掉包内文件。
       // 本次启动若缓存还没有、旧 vendor 仍完整可用，就先把它迁移到包外缓存——
@@ -1631,45 +1704,17 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       }
       let confirmSent = false // prevent duplicate confirm dialogs
       const startDesktop = (allowFetch = false) => {
-        if (desktop) return
+        if (desktop || desktopDisposed) return
         // Boot-time call: respect the setting (desktopMode may be false).
         // User-action calls (watch / /desktop/start): the caller already
         // verified desktopMode flipped to true, so skip this guard —
         // settings.get() may still reflect the OLD value at this point.
         if (!allowFetch && settings.get().desktopMode === false) return
-        // 没有监听 origin 时直接放弃本次启动：这与「没有 Electron 后端」不同，
-        // 不能落到下面的下载确认分支（否则会引导用户下载运行时，装完仍起不了窗）。
-        if (!desktopUrl()) {
-          logger.error?.('dsh-pet-remielle: webServer 尚未就绪（无监听 origin），本次不启动桌面窗')
+        const backend = fallbackBackend ?? resolveBackend()
+        if (backend && (!fallbackBackend || isUsableElectronRoot(desktopCacheDir()))) {
+          spawnWindow(backend, allowFetch)
           return
         }
-        /** Create a DesktopWindow, attach it, and broadcast state. */
-        const spawnWindow = () => {
-          const url = desktopUrl()
-          if (!url) {
-            logger.error?.('dsh-pet-remielle: webServer 尚未就绪（无监听 origin），本次不启动桌面窗')
-            return false
-          }
-          let w
-          try {
-            w = new DesktopWindow({ url, webUrl: dshWebUrl(), logger, onExit: onDesktopExit, posX: settings.get().desktopX, posY: settings.get().desktopY, rendererHeader: desktopRendererHeader })
-          } catch (error) {
-            logger.error?.(`dsh-pet-remielle: 创建桌面窗失败：${String(error)}`)
-            return false
-          }
-          if (!w.backend) return false
-          desktop = w
-          try {
-            w.start()
-          } catch (error) {
-            logger.error?.(`dsh-pet-remielle: 启动桌面窗进程失败：${String(error)}`)
-            desktop = undefined
-            return false
-          }
-          armDesktopReady()
-          return true
-        }
-        if (spawnWindow()) return
         // No Electron runtime yet.  Only fetch on demand when the user
         // *actively* turns desktop mode on (settings toggle or in-page
         // "open desktop window"); boot-time call stays on the in-page pet.
@@ -1678,6 +1723,10 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           return
         }
         if (confirmSent) return // already waiting for user confirmation
+        if (fallbackBackend) {
+          confirmSent = hub.notify({ protocolVersion: 1, kind: 'download', phase: 'confirm', defaultCache: true }) > 0
+          return
+        }
         confirmSent = true
         // 缺什么文件一并打出：运行时根残缺时「no backend」只有一句会看不出残缺点。
         // 运行时现在装在包外缓存；缓存不存在时回落到旧 vendor 目录做诊断。
@@ -1708,6 +1757,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         downloading = true
         hub.notify({ protocolVersion: 1, kind: 'download', phase: 'start', percent: 0 })
         ensureElectronRuntime({
+          vendorDir: fallbackBackend ? desktopCacheDir() : undefined,
           onProgress: (m) => {
             logger.info?.(`dsh-pet-remielle: ${m}`)
             const pct = /(\d+)%/.exec(m)
@@ -1719,31 +1769,13 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             logger.info?.(`dsh-pet-remielle: Electron ready at ${exe}, starting desktop window`)
             downloading = false
             confirmSent = false
-            if (desktop) return // already running
+            if (desktop || desktopDisposed || settings.get().desktopMode === false) return
             // Open the window directly using the known path instead of
             // relying on resolveBackend() which re-scans and may not
             // find the freshly installed runtime in time.
-            const url = desktopUrl()
-            if (!url) {
-              logger.error?.('dsh-pet-remielle: webServer 尚未就绪（无监听 origin），下载完成后不启动桌面窗')
-              downloading = false
-              confirmSent = false
-              return
-            }
             const petWindowCjs = new URL('../src/pet-window.cjs', import.meta.url)
             const backend = { kind: 'electron', command: exe, args: [petWindowCjs.href.startsWith('file://') ? fileURLToPath(petWindowCjs) : String(petWindowCjs)] }
-            const w = new DesktopWindow({ url, webUrl: dshWebUrl(), logger, onExit: onDesktopExit, backend, posX: settings.get().desktopX, posY: settings.get().desktopY, rendererHeader: desktopRendererHeader })
-            desktop = w
-            try {
-              w.start()
-            } catch (error) {
-              // 启动失败必须清掉 desktop：否则后续 startDesktop 会因 if (desktop) 直接返回，
-              // 用户只能关开一次才恢复。页面宠物保持可见。
-              logger.error?.(`dsh-pet-remielle: 下载完成后启动桌面窗失败：${String(error)}`)
-              desktop = undefined
-              return
-            }
-            armDesktopReady()
+            spawnWindow(backend, true)
           })
           .catch((error) => {
             hub.notify({ protocolVersion: 1, kind: 'download', phase: 'error', text: error.message })
@@ -1795,7 +1827,12 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       // 失败只记日志并跳过该条，其余端点照常注册。
       const registerRoute = (route) => {
         try {
-          return httpCtx.webServer.register(route)
+          const dispose = httpCtx.webServer.register(route)
+          desktopRoutes.set(route.path, route.handler)
+          return () => {
+            if (desktopRoutes.get(route.path) === route.handler) desktopRoutes.delete(route.path)
+            dispose?.()
+          }
         } catch (error) {
           logger.error?.(`dsh-pet-remielle: 路由注册失败 ${route?.path ?? '?'}：${String(error)}`)
           return () => {}
@@ -1831,6 +1868,10 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           kind: 'exact',
           path: SESSION_OPEN_ENDPOINT,
           handler: createSessionOpenHandler({
+            isKnownSession: (id) => !!ctx.sessions?.get?.(id) || completionQueue.has(id)
+              || reducer.states().some((entry) => entry.sessionId === id),
+            isApprovalPending: (id, approvalId) => !!approvalId && reducer.states().some((entry) =>
+              entry.sessionId === id && entry.approval && entry.approvalId === approvalId),
             notify: (payload) => {
               const delivered = hub.notify(payload)
               if (payload?.sessionId) dismissErrorIfNeeded(payload.sessionId)
@@ -1889,7 +1930,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       httpCtx.effect(
         () => registerRoute({ kind: 'exact', path: RUNTIME_ENDPOINT, handler: async (req, res) => {
           if (!localOnly(req, res)) return
-          const cacheDir = runtimeCacheDir({ platform: process.platform, arch: process.arch })
+          const cacheDir = desktopCacheDir()
           const userDataDir = userDataDirOf()
           if (req.method === 'GET') {
             try {
@@ -1939,7 +1980,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           // 订阅者类型入 hub：?client=pet（桌宠窗口）不参与 delivered 计数，
           // 否则它常驻订阅会让 session-action 永远“已送达”，暂存兜底成死代码。
           const client = streamClientOf(req.url)
-          hub.add(res, { client })
+          if (!hub.add(res, { client })) return res.end()
           // 无网页在线时点卡的动作在此重放：新网页订阅者握手即补收最新一条
           // session-action。桌宠窗口会丢弃带 kind 的帧——跳过重放，防止
           // 它断线重连时把暂存动作抢收吞掉。
@@ -2053,7 +2094,12 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             // jsonResponse → ERR_HTTP_HEADERS_SENT（实测宿主日志反复告警）。
             else if (action === 'cancel-download') { confirmSent = false; jsonResponse(res, 200, { ok: true }); return }
             // 窗口主进程 show() 之后回报：宿主据此才把 desktopActive 置 true（隐藏页面宠物）。
-            else if (action === 'ready') { markDesktopReady(); jsonResponse(res, 200, { ok: true, desktopActive }); return }
+            else if (action === 'ready') {
+              if (!isDesktopRequest(req)) { jsonResponse(res, 403, { error: 'desktop channel only' }); return }
+              markDesktopReady()
+              jsonResponse(res, 200, { ok: true, desktopActive })
+              return
+            }
             else {
               jsonResponse(res, 400, { ok: false, error: 'expected /desktop/start, /desktop/stop, /desktop/confirm-download, /desktop/cancel-download, or /desktop/ready' })
               return
@@ -2083,6 +2129,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       // 一键更新会替换插件目录内的文件：先停掉桌宠窗并等进程退出，避免窗口
       // 进程在更新期间继续占用旧页面/运行时（Runtime 本身现已缓存在包外）。
       setSelfUpdateHooks({
+        manager: hostService(httpCtx, 'pluginManager'),
         stopDesktopWindow: async (reason = 'self-update') => {
           const w = desktop
           await w?.stop(reason)
@@ -2116,6 +2163,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         'dsh-pet-remielle: install info endpoint',
       )
       httpCtx.effect(() => () => {
+        desktopDisposed = true
         unwatchDesktop()
         stopDesktop('dsh-host-stop')
         // 宿主退出时终止进行中的 pnpm/git：孤儿进程会把 node_modules 改成
@@ -2129,6 +2177,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     clearInterval(watchdogTimer)
     offEvent?.()
     offDisposed?.()
+    offStream?.()
     unwatch()
     // 告别帧（issue #34）：此刻 SSE 连接还活着、路由尚未被宿主注销，先推
     // plugin-gone 让页面里所有客户端立即自拆（毫秒级消失），再关流。推不出去

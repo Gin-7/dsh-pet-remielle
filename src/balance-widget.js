@@ -42,7 +42,7 @@
     if (balance === null || balance === undefined || !isFinite(Number(balance))) return '--'
     var num = Number(balance)
     var fixed = num.toFixed(2)
-    currency = currency || 'CNY'
+    currency = /^[A-Z]{3}$/.test(String(currency || '')) ? String(currency) : 'CNY'
     return currency === 'CNY' ? '¥ ' + fixed : fixed + ' ' + currency
   }
 
@@ -130,7 +130,7 @@
           var nc = String(data.currency || 'CNY')
           var changed = state.balance !== null && (nb !== state.balance || nc !== state.currency)
           state.balance = nb
-          state.currency = nc
+          state.currency = /^[A-Z]{3}$/.test(nc) ? nc : 'CNY'
           state.message = ''
           state.usageError = data.usageError ? String(data.usageError) : ''
           state.todayUsage = data.todayUsage !== undefined ? data.todayUsage : null

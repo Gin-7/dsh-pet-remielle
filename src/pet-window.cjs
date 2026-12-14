@@ -5,7 +5,7 @@
  * Windows (crashes with exit -1 during app startup), while .cjs works.
  *
  * Configuration arrives via environment variables (DSH_PET_URL,
- * DSH_WEB_URL, DSH_PET_PARENT_PID): passing extra CLI args to a spawned
+ * DSH_PET_SOCKET, DSH_PET_PARENT_PID): passing extra CLI args to a spawned
  * Electron on Windows crashes with exit -1, while env is stable.
  *
  * Creates a frameless, transparent, always-on-top window that loads the
@@ -14,11 +14,18 @@
  * closing DSH tears the pet down without leaving a stray process.
  */
 
-const { app, BrowserWindow, ipcMain, screen, session, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, protocol, screen } = require('electron')
 const { rmSync } = require('node:fs')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const petWindowPaths = require('./pet-window-paths.cjs')
+const { DESKTOP_ORIGIN, READY_PATH, OPEN_WEB_PATH, requestDesktopChannel } = require('./desktop-channel.cjs')
+
+const channel = { socketPath: process.env.DSH_PET_SOCKET, key: process.env.DSH_PET_SOCKET_KEY }
+delete process.env.DSH_PET_SOCKET_KEY
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'remielle-pet', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+])
 
 // Electron 在 macOS 上为透明窗（transparent:true）触发 'textured' 弃用警告。
 // 它无害（窗口正常工作），但会被子进程 stderr 转发进宿主终端造成噪音。
@@ -120,34 +127,14 @@ function readSystemScaleFactor() {
   }
 }
 
-if (!url) {
-  console.error('dsh-pet-window: missing DSH_PET_URL')
+if (!url || !url.startsWith(`${DESKTOP_ORIGIN}/`) || !channel.socketPath || !channel.key) {
+  console.error('dsh-pet-window: missing desktop channel')
   app.exit(1)
 }
 
 app.whenReady().then(() => {
-  // 可选的渲染进程准入头，只为私有/下游 DSH Desktop 构建保留。
-  //
-  // 核对结论：公开 DSH（含 0.2.1-rc.2 的全部 tag、分支与 git 历史）都没有
-  // desktopBrowserAccess 服务；公开 Desktop 的转发层 web-document.ts 会删掉
-  // Origin / Sec-Fetch-Site 并注入宿主 cookie，本插件的回环 + Host 同源守卫
-  // 因此直接放行。头名/值仍由宿主上下文经 env 传入，未提供时不装（普通 web 宿主）。
-  const rendererHeaderName = process.env.DSH_PET_RENDERER_HEADER_NAME
-  const rendererHeaderValue = process.env.DSH_PET_RENDERER_HEADER_VALUE
-  let carrierOrigin = ''
-  try { carrierOrigin = new URL(url).origin } catch { /* url 已在前置校验通过 */ }
-  if (rendererHeaderName && rendererHeaderValue && carrierOrigin) {
-    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
-      const requestHeaders = { ...details.requestHeaders }
-      for (const key of Object.keys(requestHeaders)) {
-        if (key.toLowerCase() === rendererHeaderName.toLowerCase()) delete requestHeaders[key]
-      }
-      try {
-        if (new URL(details.url).origin === carrierOrigin) requestHeaders[rendererHeaderName] = rendererHeaderValue
-      } catch { /* 非法 URL 不注入 */ }
-      callback({ requestHeaders })
-    })
-  }
+  protocol.handle('remielle-pet', (incoming) => requestDesktopChannel(channel, incoming, { renderer: true }))
+  const requestHost = (endpoint, init) => requestDesktopChannel(channel, new Request(`${DESKTOP_ORIGIN}${endpoint}`, init))
   // UI 缩放补偿：上方 force-device-scale-factor=1 把渲染钉在 100%，高缩放屏
   // （真实缩放 R，如 200%）上网页端元素物理大小 = CSS×R，桌宠若不补偿就只有
   // 一半。坐标系事实（Per-Monitor-V2 感知进程实测，200% 屏）：force-dsf=1 下
@@ -193,6 +180,8 @@ app.whenReady().then(() => {
       preload: path.join(__dirname, 'pet-preload.cjs'),
     },
   })
+  win.webContents.on('will-navigate', (event) => event.preventDefault())
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   // 实测：构造不带 x/y 时 Electron 会把窗口自动 fit 进 workArea；窗口高超过
   // 工作区时会被钳制裁底。setBounds 显式坐标不受此钳制，故创建后立即按当前
   // 位置补回完整尺寸。持久化坐标只做「可达性」钳制：对所有显示器 bounds 求
@@ -348,31 +337,30 @@ app.whenReady().then(() => {
   // 位置持久化兜底（issue #21 "有时不记忆"）：回写原本只有渲染层 pointerup
   // 一条路径，链路任何一环失手（moved 未置位、fetch 被静默吞掉、拖完立刻退出）
   // 都会丢档。渲染层唯一必然发出的是 dragEnd IPC（endPetDrag 无条件调用），
-  // 所以主进程在 drag-end 处直接 PATCH 宿主 config 兜底。/plugins 端点只校验
-  // loopback 来源无需令牌（渲染层相对 fetch 不带 query 也能过即为证明）。
+  // 所以主进程在 drag-end 处经桌面通道 PATCH 宿主 config 兜底。
   // 与渲染层写同一坐标，幂等；坐标没变时跳过。
-  const hostOrigin = new URL(url).origin
-  // 窗口真正显示后再告诉宿主「可见了」：宿主据此才把 desktopActive 置 true 并隐藏
-  // 页面宠物。失败重试 2 次（本地回环，正常不会失败）。
   let readyAttempts = 0
   const reportDesktopReady = () => {
     readyAttempts += 1
-    fetch(`${hostOrigin}/plugins/dsh-pet-remielle/desktop/ready`, { method: 'POST', body: '{}' })
+    requestHost(READY_PATH, { method: 'POST', signal: AbortSignal.timeout(1500) })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.body?.cancel()
+      })
       .catch(() => { if (readyAttempts < 3) setTimeout(reportDesktopReady, 800) })
   }
   let lastSavedPos = null
-  // PATCH 宿主 config（/plugins 端点只校验 loopback 来源，无需令牌）。2s 超时
-  // 避免网络异常时把调用方挂住。
   function patchHostConfig(body, label) {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 2000)
-    return fetch(`${hostOrigin}/plugins/dsh-pet-remielle/config`, {
+    return requestHost('/plugins/dsh-pet-remielle/config', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     }).then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      return res.body?.cancel()
     }).catch((err) => {
       // 窗口/页面销毁（宿主退出、插件卸载、窗口关闭）会让在途请求以 AbortError
       // 结束，这是预期路径，不刷错误日志；其余失败仍要可见。
@@ -558,16 +546,14 @@ app.whenReady().then(() => {
     return next
   })
 
-  // 无网页客户端在线时点击气泡卡：渲染层只发信号，URL 由宿主经 DSH_WEB_URL
-  // 传入（桌面模式依赖带进程 token 的根路径，0.1.2 起提供；当前支持 DSH > 0.2.0）。
-  // 用 href 而不是 origin：token 在 query 上，303 换 cookie 时也会丢掉其它参数。
-  ipcMain.handle('open-dsh-page', () => {
+  ipcMain.handle('open-dsh-page', async (event) => {
+    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== url) return false
     try {
-      const target = new URL(process.env.DSH_WEB_URL || new URL('/', url).origin)
-      if (target.protocol !== 'http:' && target.protocol !== 'https:') return false
-      return shell.openExternal(target.href)
+      const response = await requestHost(OPEN_WEB_PATH, { method: 'POST', signal: AbortSignal.timeout(5000) })
+      await response.body?.cancel()
+      return response.ok
     } catch {
-      return Promise.resolve(false)
+      return false
     }
   })
 
@@ -650,7 +636,6 @@ app.whenReady().then(() => {
   win.setAlwaysOnTop(true, 'screen-saver')
   win.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true })
 
-  win.loadURL(url)
   // zoom 必须在导航完成后设置：loadURL 之前调用的 setZoomFactor 会在导航提交
   // 时被重置回 1（活体实测：内容未放大、图案只剩一半大，且拖动自校准随之测出
   // ~0.54 的错误系数，位移被放大近一倍、一拖就冲出屏幕），故挂在导航完成后。
@@ -661,17 +646,13 @@ app.whenReady().then(() => {
   })
   win.webContents.on('did-fail-load', (_e, code, desc, furl) => console.log('[pet] FAIL:', code, desc, furl))
   win.webContents.on('console-message', (_e, level, msg) => console.log('[pet-console]', level, String(msg).slice(0, 160)))
-  // 统一显示入口。透明窗的 ready-to-show 并不保证触发：实测同一台机器连续启动
-  // 会出现一次不触发，窗口停在 show:false 永远不可见——宿主那边 desktopActive
-  // 已经置 true、页面宠物被隐藏，用户看到的是「桌面模式没有出现，关开一次才好」。
-  // 该事件依赖首帧绘制，而隐藏的透明窗在页面首帧为全透明（宠物图尚未解码）时
-  // 可能一直不产生帧，于是永远等不到。故页面加载完成与一个硬超时各兜一次，
-  // 三处共用同一个 once 语义的 showWindow；透明窗先显示不会有白底闪烁。
   let shown = false
-  const showWindow = () => {
+  ipcMain.on('pet-view-ready', (event) => {
     if (shown || win.isDestroyed()) return
+    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== url) return
+    win.show()
+    if (!win.isVisible()) return
     shown = true
-    try { win.show() } catch { /* 窗口销毁竞态 */ }
     reportDesktopReady()
     // show 时 Electron 可能对超出 workArea 的窗口再做一次 fit 钳制；显示稳定
     // 后重申完整尺寸兜底。
@@ -682,16 +663,12 @@ app.whenReady().then(() => {
         win.setBounds({ x: lx, y: ly, width: petW, height: petH })
       } catch { /* 窗口销毁竞态，忽略 */ }
     }, 250)
-  }
-  win.once('ready-to-show', showWindow)
-  win.webContents.once('did-finish-load', () => {
-    setTimeout(showWindow, 250)
   })
-  setTimeout(showWindow, 3000)
   win.on('closed', () => {
     stopHitTimer()
     app.quit()
   })
+  void win.loadURL(url).catch(() => app.quit())
 
   // Watchdog: when the DSH host process goes away, take the pet with it.
   // kill(pid, 0) 的语义：ESRCH=进程不存在；EPERM=存在但无权发信号——后者

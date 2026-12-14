@@ -138,7 +138,7 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
       return {
         ok: true,
         totalBalance: Number(info.total_balance),
-        currency: String(info.currency || 'CNY'),
+        currency: /^[A-Z]{3}$/.test(String(info.currency || '')) ? String(info.currency) : 'CNY',
         balanceSource: 'apikey',
         updatedAt: new Date(now()).toISOString(),
       }

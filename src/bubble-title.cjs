@@ -85,7 +85,7 @@
 
   // 贴纸变了，或 WAITING / ERROR / SUCCESS / attention / 完成卡 / 占位卡，
   // 立即更新；否则等 BUBBLE_TITLE_MS 到期再刷出等待中的 pending。
-  function applyBubbleTitle(el, entry) {
+  function applyBubbleTitle(el, entry, onDeferredTitle) {
     var text = entry.message || ''
     var mood = entry.mood || ''
     var state = entry.state || ''
@@ -116,6 +116,7 @@
         el.titleTimer = 0
         if (el.pendingTitle && el.pendingTitle !== el.lastText) {
           commitBubbleTitle(el, el.pendingTitle, el.pendingMood || el.titleMood)
+          if (onDeferredTitle) onDeferredTitle()
         }
       }, Math.max(16, BUBBLE_TITLE_MS - elapsed))
     }

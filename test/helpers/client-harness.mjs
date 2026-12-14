@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 
 export const CLIENT = new URL('../../lib/client.js', import.meta.url)
 export const CLIENT_CORE = new URL('../../src/client.core.js', import.meta.url)
-export const STATUS_COPY = new URL('../../src/status-copy.js', import.meta.url)
+const loadClient = new Function('window', 'document', 'EventSource', 'fetch', 'navigator', 'Blob', readFileSync(CLIENT, 'utf8'))
 
 export function createHarness(initialCurrent = 'other', autoSelect = true, snapshotItems = [], modernNavigation = false, withLayout = true) {
   const elements = []
@@ -218,14 +218,20 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     cancelAnimationFrame() {},
     dispatchEvent() {},
   }
+  let stateResponse = { ok: true, status: 200, json: async () => null }
   const fetch = async (url, options = {}) => {
     fetches.push({ url, options })
-    if (String(url).endsWith('/state')) return { ok: true, json: async () => null }
+    if (String(url).endsWith('/state')) return stateResponse
     return { ok: true, json: async () => ({ ok: true }) }
   }
 
-  const code = readFileSync(CLIENT, 'utf8')
-  new Function('window', 'document', 'EventSource', 'fetch', 'navigator', 'Blob', code)(window, document, EventSourceStub, fetch, navigatorStub, BlobStub)
+  async function pollState(status, snapshot) {
+    stateResponse = { ok: status === 200, status, json: async () => snapshot }
+    stream.onerror()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  loadClient(window, document, EventSourceStub, fetch, navigatorStub, BlobStub)
   const moduleExports = window.factory((id) => {
     if (id === 'react') return { createElement: () => ({}), Fragment: Symbol('Fragment') }
     throw new Error(`unexpected require: ${id}`)
@@ -332,7 +338,19 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     focused = next
     dispatchWindowEvent(next ? 'focus' : 'blur')
   }
-  return { allowClicks, applyAgain: () => moduleExports.apply(makeCtx()), emitRemote: (name, ...args) => { for (const sub of [...remoteSubs]) if (sub.name === name) sub.cb(...args) }, remoteSubs, roots: () => body.children.filter((child) => child.attrs && 'data-rm2-pet-root' in child.attrs && !child.removed).length, beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent, dispose: () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() }, elements, fetches, navigator: navigatorStub, opened, panel: approvalPanel, otherPanel: otherApprovalPanel, select, send, setApprovalDom: (next) => { if (Array.isArray(next.scopedRoots)) scopedRoots = next.scopedRoots; if (Array.isArray(next.loosePanels)) loosePanels = next.loosePanels }, setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.length, window }
+  return {
+    allowClicks, applyAgain: () => moduleExports.apply(makeCtx()),
+    emitRemote: (name, ...args) => { for (const sub of [...remoteSubs]) if (sub.name === name) sub.cb(...args) },
+    remoteSubs, roots: () => body.children.filter((child) => child.attrs && 'data-rm2-pet-root' in child.attrs && !child.removed).length,
+    beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent,
+    dispose: () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() },
+    elements, fetches, navigator: navigatorStub, opened, panel: approvalPanel, otherPanel: otherApprovalPanel, pollState, select, send,
+    setApprovalDom(next) {
+      if (Array.isArray(next.scopedRoots)) scopedRoots = next.scopedRoots
+      if (Array.isArray(next.loosePanels)) loosePanels = next.loosePanels
+    },
+    setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.length, window,
+  }
 }
 
 export const base = {

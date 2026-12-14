@@ -12,7 +12,7 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 - Built-in version check + one-click incremental update
 - Shared settings in Settings and the plugin detail page (appearance / pets / behavior / desktop float / about)
 
-> Compatible with DeepSeek Harness (and its forks) web profile; desktop mode is off by default and can be enabled anytime. Desktop mode requires DSH `>= 0.1.2-alpha.1` to provide an authenticated root URL with a launch token.
+> Compatible with the DeepSeek Harness web profile and its forks on DSH `>0.2.0 <0.4.0-0`, including `0.3.0-rc.1`. Requires Node.js `>=24.22.3`. Desktop mode is off by default and can be enabled anytime.
 
 ---
 
@@ -27,7 +27,7 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Multi-session priority | Approval > plan review > waiting for an answer (ask_user_question) > completion reminder > waiting/error > current session > state priority > recency. Hysteresis only stabilizes the top two; third and later still rotate with recency |
 | Live push | SSE stream (auto-reconnect + polling fallback) |
 | Status bubble | Adaptive two-layer deck on both the in-page pet and the desktop window: top status card + `+N` summary backboard; message + detail (project · completed x/y · phase) |
-| Session actions | Web and desktop match: card / `?` / `!` open the session, `✓` allows once; with no web client online, a card/icon click opens the DSH page in the system browser |
+| Session actions | Web and desktop match: cards / `?` / `!` open the session, and `✓` allows once; clicking a card with no web client online opens DSH in the system browser |
 | Completion reminders | Persist until handled; a completion on the current session is auto-cleared only by a foreground browser tab (even while the desktop window is up), so background tabs never clear a reminder ahead of you; the desktop window only shows the reminder — opening that session (in-page jump, browser, or clicking the desktop completion card) also clears it. The already-open session has no unread dot (current Host lifetime only) |
 | Error reminders | A failed turn (model-call error, etc.) keeps the pink attention mark until that conversation is opened; a failure in the current session never becomes a reminder. Opening the session (bubble jump or sidebar) dismisses it. Approvals and questions are unchanged |
 | Balance | With both status and usage on, the left dot or a wheel on the bubble switches to the balance page (60s auto-refresh, rolling-number animation, stale fallback on network blips); stays on the current page, no auto-return |
@@ -97,12 +97,12 @@ Plugin row id: `dsh-pet-remielle`. Uninstalling removes everything cleanly.
 
 ## Updating
 
-Built-in update check in Plugins → Remielle Desktop Pet → About + bottom-right update bubble: checks GitHub for the latest version and offers one-click update.
+Built-in update check in Plugins → Remielle Desktop Pet → About + bottom-right update bubble: registry installs use the official DSH plugin manager to find compatible versions and update them, including its failure restoration. The DSH Plugins page is also available from the update card.
 
 | Install type | Version | Update method |
 |---|---|---|
 | Local link | ≥ 0.3.0 | One-click `git pull` (incremental) |
-| npm registry | ≥ 0.3.0 | One-click `pnpm update dsh-pet-remielle` (incremental) |
+| npm registry | ≥ 0.3.0 | Official `pluginManager.listVersions` / `updateBundle`; older hosts retain `pnpm update --latest` |
 | Any type | < 0.3.0 | **No auto-update**: package/row-id changed since 0.3.0 — must fully uninstall then reinstall |
 
 > **Why?** Before 0.3.0 there were package/row-id renames (before 0.2.0 it was `@dsh-external/dsh-client-ui-pet-remielle`, from 0.2.0–0.3.0 it was `dsh-pet-remielle`). `git pull`/`pnpm update` can't cross that boundary, so versions below 0.3.0 must be uninstalled first (otherwise you get `loaded without registering … via __ModuleLoader__.load` errors):
@@ -126,7 +126,8 @@ dsh plugin --profile web add dsh-pet-remielle
 `desktopMode` is off by default. When enabled, a **transparent, always-on-top, frameless** Electron window displays the pet.
 
 - Window supports dragging (position remembered), scroll-wheel zoom, double-click drawing, right-click menu.
-- Status/balance bubbles match the web pet: stacked session cards, a single toggle dot, the same tooltips and click behavior; `✓` still clicks Allow once.
+- The independent window uses a private local channel for assets, state and configuration. It does not need browser login cookies; the in-page pet stays visible until the first frame loads and the window is visible.
+- Status/balance bubbles match the web pet: stacked session cards, a single toggle dot, and the same tooltips; `✓` clicks Allow once when a web client is connected. Offline approvals are not replayed.
 - Known limit: the sidebar “pending content” green-dot feed is synced only while a **web client is online**. Reminders that appear while the page is closed may be missing from the desktop bubble until the page is opened again.
 - The desktop window compensates UI size from the system scale so it matches the in-page pet.
 - Double-click drawing: artwork appears in a **desktop top-right** independent window, brush-reveal along the diagonal, then "Pleased → fade-out".
@@ -134,7 +135,9 @@ dsh plugin --profile web add dsh-pet-remielle
 - Closing/switching returns to the in-page pet automatically; the window closes when the DSH host exits (within 1 second).
 - The desktop window's Electron data dir is pinned under the system application-data directory (`%APPDATA%\dsh-pet-remielle` on Windows) instead of a temp dir, which disk-cleanup tools would wipe along with its cache. Only one desktop window may hold it at a time: on detecting another live instance (host restarted while the old window is still exiting) it falls back to a pid-suffixed sibling directory, so the two never share one Chromium cache.
 
-**Electron runtime sources (probed in order):** `DSH_PET_ELECTRON` → `vendor/electron-<platform>-<arch>/` (not in Git; downloaded for the current system) → system-installed Electron → none → in-page only.
+**Electron runtime sources (in order)** `DSH_PET_ELECTRON` → external cache → `vendor/electron-<platform>-<arch>/` → system-installed Electron → in-page only.
+
+On Windows, if Electron exits with `0x80000003` before the window is ready, Remielle retries once from the default cache if the first launch used another location. If the default cache is missing, turning on desktop mode prompts you to download the runtime. You can cancel and keep using the in-page pet. Restarting DSH restores the configured search order.
 
 > **First run**: if desktop mode is enabled but no Electron runtime is found locally, a **prompt will offer to download and install it** (requires confirmation, about 100–220 MB). Download failure falls back to in-page display automatically. You can also manually extract the matching Electron release to `vendor/electron-<platform>-<arch>/` or set `DSH_PET_ELECTRON` to an existing executable (`electron.exe` on Windows, `Electron.app/Contents/MacOS/Electron` on macOS, `electron` on Linux).
 
@@ -201,7 +204,10 @@ Pet registry as its own tab, alongside **Appearance / Pets / Behavior / Desktop 
 ```powershell
 npm install
 node scripts/build-client.mjs    # Build lib/client.js (version injected from package.json)
-npm test                          # node --test unit tests
+npm test                          # Quick checks for DSH compatibility, session state, approvals and desktop communication
+npm run test:all                  # Build once and run all tests, including the quick checks
+npm run test:unit                 # Unit tests only
+npm run test:platform             # Platform tests only
 npm run check                     # Syntax check
 ```
 
@@ -245,8 +251,8 @@ test/                 # node --test
 
 > When you add a shared module, wire it into **both** `scripts/build-client.mjs`
 > (web bundle) and the host's route registration (desktop window). Verify the
-> actual script response in `test/host-transport.test.js`, and check the page's
-> script src and shared-module calls in `test/desktop-window-ui.test.js`.
+> scripts referenced by the page and their exports in `test/platform/desktop-channel.integration.test.js`.
+> Check how the window uses those modules in `test/desktop-window-ui.test.js`.
 
 ### Publishing to npm
 

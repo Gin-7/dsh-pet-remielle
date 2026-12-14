@@ -12,7 +12,7 @@
 - 一键版本检查 + 增量更新
 - 设置页与插件详情页共用设置（外观 / 宠物 / 行为 / 桌面悬浮 / 关于）
 
-> 兼容 DeepSeek Harness（含其分支）的 web profile；**要求 DSH `> 0.2.0`（0.2.1 起，0.3.0 以下）**，更早版本不再支持（`engines.dsh` 会在安装时拦下）。桌面悬浮模式默认关闭，可按需开启。
+> 兼容 DeepSeek Harness（含其分支）的 web profile。**要求 DSH `>0.2.0 <0.4.0-0`，含 `0.3.0-rc.1`，Node.js `>=24.22.3`**。桌面悬浮模式默认关闭，可按需开启。
 
 ---
 
@@ -27,7 +27,7 @@
 | 多 Session 优先级 | 审批 > 计划审核 > 等待回答 > 完成提醒 > 等待/错误 > 当前会话 > 状态优先级 > 更新时间。同级仅稳定前两名，第三名及以后仍随更新时间轮转 |
 | 实时推送 | SSE 流（断线自动重连 + 轮询兜底） |
 | 状态气泡 | 页面内与桌面悬浮均使用自适应两层牌叠：顶层状态卡 + 带 `+N` 的汇总背板；message + detail（项目 · 已完成 x/y · 阶段） |
-| 会话操作 | 网页与桌面一致：点卡片 / `?` / `!` 打开对应会话，`✓` 允许一次；无网页客户端在线时点卡片/图标用系统浏览器打开 DSH 页面 |
+| 会话操作 | 网页与桌面一致：点卡片 / `?` / `!` 打开对应会话，`✓` 允许一次；无网页客户端在线时点卡片用系统浏览器打开 DSH 页面 |
 | 完成提醒 | 后台完成后保留绿点直至处理；仅前台可见的标签页中的当前会话会自动消除（即便此刻正开着桌面悬浮窗），后台标签页不抢清除；桌面悬浮窗只展示提醒，点开该会话（网页内跳转、浏览器打开，或点击桌面完成卡）同样消除。当前已打开会话不显示未读绿点（仅当前 Host 生命周期） |
 | 出错提醒 | 后台回合失败（模型调用失败等）保留粉圈直至打开该对话；当前会话失败不进提醒。点气泡跳转或侧边栏点进该对话后提醒消失。审批/提问不受影响 |
 | 余额 | 状态与用量都开启时，点气泡左侧圆点或在气泡上滚轮切换余额页（60s 自动刷新、数字滚动动画、网络抖动沿用最近余额）；停在当前页，不自动回落 |
@@ -97,12 +97,12 @@ dsh plugin --profile web add "C:\Users\you\Downloads\dsh-pet-remielle-<version>.
 
 ## 更新
 
-插件内置「宠物管理 → 更新」页 + 右下角更新气泡：检查 GitHub 最新版本，发现新版可一键更新。
+插件内置「宠物管理 → 更新」页 + 右下角更新气泡。注册表安装优先通过 DSH 官方插件管理器检查兼容版本并执行一键更新；管理器负责替换失败时的恢复，也可打开 DSH 插件页面操作。
 
 | 安装形态 | 版本 | 更新方式 |
 |---|---|---|
 | 本地链接（link） | ≥ 0.3.0 | 一键 `git pull`（增量） |
-| npm 注册表（registry） | ≥ 0.3.0 | 一键 `pnpm update dsh-pet-remielle`（增量） |
+| npm 注册表（registry） | ≥ 0.3.0 | 官方 `pluginManager.listVersions` / `updateBundle`；旧宿主保留 `pnpm update --latest` |
 | 任意形态 | < 0.3.0 | **不支持自动更新**：0.3.0 起包名已变更，需彻底卸载旧版本后重新安装 |
 
 > 说明：0.3.0 之前存在**包名/行 id 变更**（0.2.0 之前为 `@dsh-external/dsh-client-ui-pet-remielle`，0.2.0–0.3.0 为 `dsh-pet-remielle`）。直接 `git pull`/`pnpm update` 无法跨过该变更，所以低于 0.3.0 **必须先卸载旧版再重装新版**（否则会出现 `loaded without registering … via __ModuleLoader__.load` 之类的加载报错）。命令如下：
@@ -126,7 +126,8 @@ dsh plugin --profile web add dsh-pet-remielle
 `desktopMode` 默认关闭。开启后使用 Electron 运行时拉起**透明、置顶、无边框**的独立窗口显示宠物。
 
 - 窗口支持拖动（位置自动记忆）、滚轮缩放、双击画画、右键菜单。
-- 状态/余额气泡与网页一致：堆叠会话卡、单圆点切换、提示文字与点击行为同网页；`✓` 仍执行「允许一次」。
+- 独立窗使用每窗私有本地通道加载素材、状态和配置，不依赖网页登录 Cookie；首帧加载且窗口可见后才隐藏网页宠物，启动失败时保留网页宠物。
+- 状态/余额气泡与网页一致：堆叠会话卡、单圆点切换、提示文字与点击行为同网页；`✓` 需要网页客户端在线才能执行「允许一次」，离线时不补发审批。
 - 已知限制：「有待处理内容」的绿点信息来自网页侧边栏，仅在**网页端在线时**同步给桌面窗。网页关闭期间出现的新提醒可能不出现在桌面气泡里，下次打开网页即可看到；日常保持网页开启则不受影响。
 - 桌面窗按系统缩放自动补偿 UI 尺寸，与网页端视觉大小一致。
 - 双击画画：作品显示在**桌面右上角**的独立小窗，粗笔刷沿对角来回揭示，完成后「得意中→淡出」。
@@ -135,6 +136,8 @@ dsh plugin --profile web add dsh-pet-remielle
 - 桌面窗的 Electron 数据目录固定在系统应用数据目录（Windows `%APPDATA%\dsh-pet-remielle`，macOS / Linux 落在各自的应用数据目录），**不放临时目录**——`%TEMP%` 会被系统磁盘清理连缓存一起删掉。同一时刻只允许一个桌面窗持有它：检测到另一个存活实例（宿主刚重启、旧窗口还没退完）时自动退避到带 pid 的兄弟目录，两者不共用同一份 Chromium 缓存。
 
 **Electron 运行时来源（按顺序探测）**：`DSH_PET_ELECTRON` 环境变量 → **包外缓存**（`%LOCALAPPDATA%\dsh-pet-remielle\electron\v<版本>-<platform>-<arch>`；macOS/Linux 用各自缓存目录；插件更新不会再清掉）→ 旧 `vendor/electron-<platform>-<arch>/`（升级兼容：缓存为空时首次启动会自动迁移到包外）→ 系统已安装的 Electron → 均无则仅页面内展示。
+
+如果 Windows 上非默认目录的 Electron 在窗口就绪前以 `0x80000003` 退出，桌宠会改用默认缓存重试一次。默认缓存缺失时，手动开启桌面模式会提示下载。取消后仍可使用网页宠物。重启 DSH 后会重新按配置探测。
 
 > **首次运行**：若开启桌面悬浮模式但本机找不到 Electron 运行时，会**提示下载并安装**（需你确认，因 Electron 运行时约 100–220MB，Windows 最大）；下载并解压到包外缓存；失败则自动回落页面内展示，不会影响其他功能。也可手动把任一对应平台的 Electron 发行包解压到 `vendor/electron-<platform>-<arch>/`（下次启动会迁移到缓存），或设置 `DSH_PET_ELECTRON` 指向现有 electron 可执行文件（Windows：`electron.exe`；macOS：`Electron.app/Contents/MacOS/Electron`；Linux：`electron`）。
 
@@ -208,7 +211,10 @@ dsh plugin --profile web add dsh-pet-remielle
 ```powershell
 npm install
 node scripts/build-client.mjs    # 构建 lib/client.js（版本号从 package.json 注入）
-npm test                          # node --test 单测
+npm test                          # 日常检查 DSH 适配、会话状态、气泡审批和桌面通信
+npm run test:all                  # 全量回归，构建一次，包含日常、单元和平台测试
+npm run test:unit                 # 只跑单元测试
+npm run test:platform             # 只跑平台测试
 npm run check                     # 语法检查
 ```
 
@@ -253,8 +259,8 @@ test/                 # node --test
 > `.cjs` 后缀是为了让宿主 ESM 能 `createRequire` 拿到导出；对外 URL 仍是 `.js`
 > （浏览器 script 不认 `.cjs` 扩展语义）。新增两端共用模块时记得同时补进
 > `scripts/build-client.mjs` 的拼接列表**和**宿主的路由注册。用
-> `test/host-transport.test.js` 验证真实路由返回脚本，再由
-> `test/desktop-window-ui.test.js` 检查页面的 script src 与共享模块调用。
+> `test/platform/desktop-channel.integration.test.js` 按页面引用加载实际路由返回的脚本并检查导出，
+> 再用 `test/desktop-window-ui.test.js` 验证共享模块在窗口中的行为。
 
 ### 发布到 npm
 
