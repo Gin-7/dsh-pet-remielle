@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSettingsScope, STATE_ENDPOINT } from '../src/index.js'
-import { PKG, checkHandler, setSelfUpdateHooks, updateHandler } from '../src/self-update.js'
+import { PKG, checkHandler, getUpdateProgress, setSelfUpdateHooks, updateHandler } from '../src/self-update.js'
 import { invoke, startHost } from './helpers/host.mjs'
 
 test('settings changes listen to the global loader notification on 0.3.0', () => {
@@ -38,8 +38,9 @@ test('0.3.0 assistant stream updates the pet without a persisted chunk event', a
 })
 
 test('official updates select a compatible version, stop the pet and report rollback on failure', async (context) => {
-  context.after(() => setSelfUpdateHooks({ manager: null, resolveInstall: null, run: null, stopDesktopWindow: null }))
+  context.after(() => setSelfUpdateHooks({ manager: null, resolveInstall: null, run: null, stopDesktopWindow: null, onUpdateFinished: null }))
   const calls = []
+  const outcomes = []
   const list = {
     status: 'listed', installed: '0.4.8', registry: 'https://registry.npmjs.org',
     versions: [
@@ -52,6 +53,7 @@ test('official updates select a compatible version, stop the pet and report roll
     resolveInstall: () => ({ mode: 'registry', version: '0.4.8' }),
     run: () => assert.fail('official updates must not execute the legacy updater'),
     stopDesktopWindow: () => { calls.push('stop') },
+    onUpdateFinished(outcome) { outcomes.push([outcome, getUpdateProgress().running]) },
     manager: {
       listVersions(name, options) { assert.equal(name, PKG); assert.deepEqual(options, {}); return list },
       updateBundle(...args) { calls.push(args); return answer },
@@ -77,4 +79,5 @@ test('official updates select a compatible version, stop the pet and report roll
   assert.equal((await invoke(checkHandler)).body.error, list.reason)
   assert.equal((await invoke(updateHandler, 'POST')).status, 500)
   assert.deepEqual(calls, [])
+  assert.deepEqual(outcomes, [['restart-required', false], ['unchanged', false], ['applied', false], ['unchanged', false]])
 })

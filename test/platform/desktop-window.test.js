@@ -136,6 +136,10 @@ test('优先通知窗口退出，超时终止，收到 exit 后只释放本次�
   failed.emit('error', new Error('ENOENT'))
   assert.equal(window.running, false)
   assert.equal(onExit.mock.callCount(), 2)
+  const manual = window.start()
+  manual.emit('message', { type: 'pet-window-closed' })
+  manual.emit('exit')
+  assert.equal(onExit.mock.calls.at(-1).arguments[2], true)
 })
 
 test('P1 Windows 非默认目录启动遇到 0x80000003 时只回退一次到系统默认缓存', context => {
