@@ -1,356 +1,146 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { CLIENT_CORE, STATUS_COPY, base, createHarness } from './helpers/client-harness.mjs'
-// 卸载清空上报（pagehide/beforeunload + sendBeacon/keepalive）由下面那条
-// 'unloading clears the reported current session…' 真派发 window 事件验证——
-// 此前这里还留着 4 条对 lib 产物的静态断言（grep addEventListener('pagehide'…
-// 与 keepalive），覆盖的是同一件事且更容易假阳。
-test('current-session uplink fires on mount and on select', () => {
-  const harness = createHarness()
-  const currentPosts = () => harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/session/current'))
-  // 挂载时即上报当前会话（fire-and-forget，宿主随下次快照带出）
-  assert.ok(currentPosts().length >= 1, 'mount should report the current session')
-  assert.equal(JSON.parse(currentPosts().at(-1).options.body).sessionId, 'other')
-  // 切换会话时重新上报
-  harness.select('ws9')
-  assert.ok(currentPosts().length >= 2, 'selecting a session should re-report')
-  assert.equal(JSON.parse(currentPosts().at(-1).options.body).sessionId, 'ws9')
-})
+import { base, createHarness } from './helpers/client-harness.mjs'
 
-test('hidden tab does not overwrite the reported current session until it becomes visible', () => {
-  const harness = createHarness('other')
-  const currentPosts = () => harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/session/current'))
-  const initialCount = currentPosts().length
+function reports(harness) {
+  return harness.fetches.filter(({ url }) => url.endsWith('/session/current'))
+    .map(({ options }) => JSON.parse(options.body))
+}
 
-  harness.setVisibility('hidden')
-  harness.select('background')
-  assert.equal(currentPosts().length, initialCount, 'hidden tab must not report its selection')
-
-  harness.setVisibility('visible')
-  assert.equal(currentPosts().length, initialCount + 1, 'becoming visible re-reports the local selection')
-  assert.equal(JSON.parse(currentPosts().at(-1).options.body).sessionId, 'background')
-})
-
-test('a focus event while hidden does not restore the current-session report', () => {
-  const harness = createHarness('other')
-  const currentPosts = () => harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/session/current'))
-  const initialCount = currentPosts().length
-
-  harness.setVisibility('hidden')
-  harness.setFocus(false)
-  harness.select('background')
-  harness.setFocus(true)
-
-  assert.equal(currentPosts().length, initialCount, 'hidden focus must not report a session')
-  harness.setVisibility('visible')
-  assert.equal(currentPosts().length, initialCount + 1, 'the visible transition reports the local session')
-})
-
-test('missing layout service keeps current-session reporting usable on older hosts', () => {
-  const harness = createHarness('other', true, [], false, false)
-  const currentPosts = () => harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/session/current'))
-  const initialCount = currentPosts().length
-
-  harness.select('background')
-  assert.equal(currentPosts().length, initialCount + 1, 'missing optional layout must not disable session reporting')
-  assert.equal(JSON.parse(currentPosts().at(-1).options.body).sessionId, 'background')
-})
-
-test('active global panel keeps the retained session completion unacknowledged', async () => {
-  const harness = createHarness('watched', true, {
-    watched: { id: 'watched', retainedBy: { mainView: 1 } },
-  }, true)
-  const completed = {
-    ...base,
-    sessions: [{
-      sessionId: 'completion:watched',
-      targetSessionId: 'watched',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  }
-
-  harness.setPanelActive(true)
-  harness.send(completed)
-  await Promise.resolve()
-  assert.equal(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')), false)
-  harness.card('任务已完成')
-
-  harness.setPanelActive(false)
-  harness.send(completed)
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')))
-})
-
-// 「只有一张完成卡」不等于「用户正在看它」。宿主没给出当前会话时（页面刚加载、
-// 多标签互相覆盖）猜错就是静默吞掉一条没看过的提醒，宁可留给手动点击。
-//
-// 这条用例钉的是「不猜」这个整体行为，**不区分** ackCurrentSessionCompletion 里
-// `if (!target) return` 那句守卫：夹具换成 undefined（触发 createHarness 的默认值
-// 'other'）结果同样是全绿，因为「没有当前会话」与「有但不匹配」都不发 ack。
-// 那句守卫也无法用行为断言单独钉住——想造出差异只能让完成卡自己也没有
-// target（entry 既无 targetSessionId 也无 sessionId，targetSessionOf 返回
-// undefined），但那样 acknowledgeCompletion(undefined) 会被它自己开头的
-// `if (!sessionId) return` 挡下，删掉守卫同样全绿（已实测）。换言之这两句
-// 守卫在所有可达路径上行为等价，后者是前者的冗余保险，不需要测试保护。
-test('a lone completion card stays unacknowledged while the viewed session is unknown', async () => {
-  const harness = createHarness(null, false, [], true)
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'completion:elsewhere',
-      targetSessionId: 'elsewhere',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  })
-  await Promise.resolve()
-  assert.equal(
-    harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')),
-    false,
-    '不知道用户在看哪个会话时，不得替用户确认唯一那张完成卡',
-  )
-  // 提醒仍在：这条只约束自动确认，不影响牌照常显示
-  harness.card('任务已完成')
-})
-
-// 桌面气泡点击必须走宿主导航：DSH 0.1.7 的 uiWorkspace.openSession 与旧路径
-// ctx.sessions.open 都要打开会话，且不带任何「允许一次」副作用。
-test('desktop bubble click opens its conversation on both navigation paths', () => {
-  for (const modern of [false, true]) {
-    const harness = createHarness('other', true, [], modern)
-    harness.send({ ...base, desktopActive: true, sessions: [] })
-    harness.send({ kind: 'session-action', sessionId: 'desk-9', approve: false })
-    assert.ok(harness.opened.includes('desk-9'), `should open the session (uiWorkspace=${modern})`)
-    assert.deepEqual(harness.allowClicks, [])
-  }
-})
-
-test('desktop completion-card click opens the conversation and acknowledges', async () => {
-  const harness = createHarness()
-  harness.send({ kind: 'session-action', sessionId: 'done-9', approve: false, completed: true })
-  assert.ok(harness.opened.includes('done-9'), 'should open the completed session')
+test('前台才上报选中会话，隐藏时忽略焦点事件，卸载只清空本标签页', () => {
+  const harness = createHarness('first', true, [], true)
+  const [initial] = reports(harness)
+  assert.equal(initial.sessionId, 'first')
+  assert.ok(initial.clientId)
+  harness.send({ ...base, desktopActive: true })
+  harness.send({ kind: 'session-action', sessionId: 'second', approve: false })
+  assert.deepEqual(harness.opened, ['second'])
   assert.deepEqual(harness.allowClicks, [])
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url, options }) => String(url).endsWith('/completion/ack') && options.body === JSON.stringify({ sessionId: 'done-9' })))
-})
+  assert.deepEqual(reports(harness).map((body) => body.sessionId), ['first', 'second'])
 
-test('内联 SUCCESS_COPY_POOL 与 status-copy.js 的 success 池逐字一致（防漂移护栏）', () => {
-  // 网页包不含 status-copy 模块，client.core.js 内联了 success 文案池；
-  // 两处必须同步维护，这里静态断言内容一致，防止后续只改一处导致漂移。
-  const core = readFileSync(CLIENT_CORE, 'utf8')
-  const copySource = readFileSync(STATUS_COPY, 'utf8')
-  // 从源码字面量中提取全部单引号字符串，得到字符串数组
-  const parsePool = (literal) => {
-    const items = [...literal.matchAll(/'([^']*)'/g)].map((match) => match[1])
-    assert.ok(items.length >= 1, `文案池不应为空：${literal}`)
-    return items
+  harness.setVisibility('hidden')
+  harness.setFocus(false)
+  harness.select('background')
+  harness.setFocus(true)
+  assert.equal(reports(harness).length, 2)
+  harness.setVisibility('visible')
+  assert.deepEqual(reports(harness).at(-1), { sessionId: 'background', clientId: initial.clientId })
+  const cleared = { sessionId: '', clientId: initial.clientId }
+  const beacons = () => harness.beacons.filter(({ url }) => url.endsWith('/session/current'))
+  for (const event of ['pagehide', 'beforeunload']) {
+    const before = beacons().length
+    harness.dispatchWindowEvent(event)
+    assert.equal(beacons().length, before + 1, event)
+    assert.deepEqual(JSON.parse(beacons().at(-1).body), cleared)
   }
-  const inlineMatch = core.match(/\bSUCCESS_COPY_POOL\s*=\s*(\[[^\]]*\])/)
-  assert.ok(inlineMatch, 'client.core.js 中应存在内联 SUCCESS_COPY_POOL 字面量')
-  const statusMatch = copySource.match(/\bsuccess:\s*(\[[^\]]*\])/)
-  assert.ok(statusMatch, 'status-copy.js 中应存在 success 池字面量')
-  assert.deepEqual(parsePool(inlineMatch[1]), parsePool(statusMatch[1]))
-})
-
-// 拼接顺序（__rm2SessionOrder / __rm2PetTip / __rm2GifFrame / __rm2BubbleTitle /
-// __rm2Markdown 必须排在 mountPet 之前）已迁到 scripts/build-client.mjs 做构建期
-// 硬断言：顺序错就直接构建失败，产物根本写不出去，比事后测产物字符串更早也更可靠。
-//
-// 这里原本还有一条「拼接顺序」的单测，已删除而不再补替代表述——消费端的早失败
-// 守卫（throw new Error('__rm2X is missing ...')）在加载真 bundle 时就会触发，
-// 本文件 38 个用例能跑起来，本身就证明守卫没有被误触发。
-
-test('unloading clears the reported current session via beacon or keepalive fetch（行为验证）', async () => {
-  // sendBeacon 可用：pagehide 清空上报走 sendBeacon
-  const harness = createHarness()
-  harness.select('ws9')
-  harness.dispatchWindowEvent('pagehide')
-  assert.equal(harness.beacons.length, 1)
-  assert.equal(JSON.parse(harness.beacons[0].body).sessionId, '')
-  assert.ok(String(harness.beacons[0].url).endsWith('/plugins/dsh-pet-remielle/session/current'))
-
-  // beforeunload 同样清空（重复清空无副作用）
-  harness.select('ws8')
-  harness.dispatchWindowEvent('beforeunload')
-  assert.equal(harness.beacons.length, 2)
-  assert.equal(JSON.parse(harness.beacons[1].body).sessionId, '')
-
-  // sendBeacon 不可用：兜底为 keepalive fetch
   harness.navigator.sendBeacon = undefined
-  harness.select('ws7')
-  const before = harness.fetches.length
   harness.dispatchWindowEvent('pagehide')
-  const fallback = harness.fetches.slice(before).find(({ url, options }) =>
-    String(url).endsWith('/session/current') && options.keepalive === true)
-  assert.ok(fallback, 'should fall back to keepalive fetch when sendBeacon is unavailable')
-  assert.equal(JSON.parse(fallback.options.body).sessionId, '')
+  assert.deepEqual(reports(harness).at(-1), cleared)
+  assert.equal(harness.fetches.findLast(({ url }) => url.endsWith('/session/current')).options.keepalive, true)
 })
 
-test('disposed client ignores later focus and visibility events', async () => {
-  const harness = createHarness('old-session')
+test('无 layout 的旧宿主重挂载只留一个实例，卸载后不再上报或确认旧会话', async () => {
+  const harness = createHarness('old', true, [], false, false)
+  assert.equal(harness.roots(), 1)
+  harness.window.__rm2PetGeneration++
+  await harness.pollState(200, base)
+  assert.equal(harness.roots(), 0, '上一代实例应在轮询时自行拆除')
+  harness.applyAgain()
+  harness.applyAgain()
+  assert.equal(harness.roots(), 1)
+  const before = reports(harness).length
+  harness.send({ kind: 'session-action', sessionId: 'next', approve: false })
+  assert.deepEqual(harness.opened, ['next'])
+  assert.equal(reports(harness).length, before + 1)
+  assert.equal(reports(harness).at(-1).sessionId, 'next')
+  harness.send({ kind: 'download', phase: 'confirm' })
+  const cancel = harness.elements.findLast(node => node.className === 'rm2-pet-confirm-btn' && node.textContent === '取消')
+  const cancellations = () => harness.fetches.filter(({ url }) => url.endsWith('/cancel-download'))
+  harness.send({ kind: 'download', phase: 'done' })
+  harness.click(cancel)
+  assert.equal(cancellations().length, 0, '下载完成后关闭弹窗应保留桌面模式')
+  harness.send({ kind: 'download', phase: 'confirm' })
+  harness.click(cancel)
+  assert.equal(cancellations().length, 1)
   harness.setFocus(false)
   harness.send({
     ...base,
-    sessions: [{
-      sessionId: 'completion:old-session',
-      targetSessionId: 'old-session',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      completed: true,
-      completionNotification: true,
-    }],
+    sessions: [{ sessionId: 'next', state: 'SUCCESS', message: '已完成', completed: true, completionNotification: true }],
   })
-  assert.equal(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')), false)
-
+  assert.equal(harness.fetches.some(({ url }) => url.endsWith('/completion/ack')), false)
   harness.dispose()
-  harness.select('new-session')
-  harness.fetches.length = 0
+  assert.equal(harness.roots(), 0)
+  const disposed = harness.fetches.length
+  harness.select('later')
   harness.setFocus(true)
   harness.setVisibility('visible')
-  await Promise.resolve()
-
-  const staleRequests = harness.fetches.filter(({ url, options }) => {
-    if (!/session\/current|completion\/ack/.test(String(url))) return false
-    return JSON.parse(options.body).sessionId === 'old-session'
-  })
-  assert.equal(staleRequests.length, 0, 'disposed client must not report or acknowledge its old session')
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.fetches.slice(disposed).filter(({ url }) => /session\/current|completion\/ack/.test(url)), [])
 })
 
-// 外观滑块/滚轮：本地预览 + 尾值合并写入 + 快照让位。
-// 背景：原实现每个 input/wheel 都发一次 PATCH；单次配置写入 160–500ms 且服务端
-// 串行，拖满一次会排数秒，期间旧快照会把乐观预览打回旧值——用户看到「先到目标
-// → 回原大小 → 再随排队写入逐级变大」。
-test('appearance sliders preview locally, coalesce writes and ignore stale snapshots', () => {
+test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，镜像仅作用于贴纸', () => {
   const harness = createHarness()
-  harness.send({ ...base, scale: 1, opacity: 1 })
-  const dock = harness.elements.find((el) => el.title === '拖动我 · 点击互动 · 右键菜单')
-  assert.ok(dock, 'dock missing')
-  const open = dock.listeners.get('contextmenu')?.[0]
-  assert.ok(open, 'dock contextmenu missing')
-  open({ preventDefault() {}, stopPropagation() {} })
+  harness.send({ ...base, scale: 0.75, mirror: true })
+  const image = harness.elements.find((node) => node.tag === 'img')
+  const stack = harness.elements.find((node) => node.className === 'rm2-pet-bubbles')
+  const bubble = harness.elements.find((node) => node.className === 'rm2-pet-bubble top')
+  assert.equal(image.style.transform, 'scaleX(-1)')
+  assert.equal(stack.style.transform, undefined)
+  assert.equal(stack.style.zoom, '0.75')
+  assert.equal(bubble.style.zoom, '0.75')
 
-  const sliders = harness.elements.filter((el) => el.className === 'rm2-pet-menu-slider')
-  assert.equal(sliders.length, 2, 'scale + opacity sliders')
-  const scale = sliders[0]
-  const img = harness.elements.find((el) => el.tag === 'img')
-  const configWrites = () => harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/config'))
-
-  // 两次快速输入：图案立刻到 180%，但还没有发请求
-  scale.value = '1.5'
-  scale.listeners.get('input')[0]({})
-  scale.value = '1.8'
-  scale.listeners.get('input')[0]({})
-  assert.equal(img.style.width, Math.round(180 * 1.8) + 'px', 'local preview applies immediately')
-  assert.equal(configWrites().length, 0, 'writes must be coalesced, not one per input')
-
-  harness.flushTitleTimers()
-  assert.equal(configWrites().length, 1, 'one trailing write')
-  assert.deepEqual(JSON.parse(configWrites()[0].options.body), { scale: 1.8 })
-
-  // 服务器还没确认：旧快照不得把宠物打回旧尺寸
-  harness.send({ ...base, scale: 1 })
-  assert.equal(img.style.width, Math.round(180 * 1.8) + 'px', 'stale snapshot must not shrink the pet')
-
-  // 快照与本地一致后让位；之后跟随服务器值
-  harness.send({ ...base, scale: 1.8 })
-  harness.send({ ...base, scale: 1.2 })
-  assert.equal(img.style.width, Math.round(180 * 1.2) + 'px', 'hold clears once confirmed')
-})
-
-test('wheel zoom accumulates locally instead of re-reading the stale snapshot', () => {
-  const harness = createHarness()
-  harness.send({ ...base, scale: 1 })
-  const dock = harness.elements.find((el) => el.title === '拖动我 · 点击互动 · 右键菜单')
-  const wheel = dock.listeners.get('wheel')?.[0]
-  assert.ok(wheel, 'dock wheel missing')
-  for (let i = 0; i < 3; i++) wheel({ preventDefault() {}, deltaY: -1 })
-  const img = harness.elements.find((el) => el.tag === 'img')
-  assert.equal(img.style.width, Math.round(180 * 1.15) + 'px', 'each notch must build on the local pending value')
-
-  harness.flushTitleTimers()
-  const writes = harness.fetches.filter(({ url }) => String(url).endsWith('/plugins/dsh-pet-remielle/config'))
-  assert.equal(writes.length, 1, 'three notches coalesce into one write')
-  assert.deepEqual(JSON.parse(writes[0].options.body), { scale: 1.15 })
-})
-
-// 空闲自动收起：空闲超过窗口期后气泡缩向宠物头部淡出；单击宠物展开；
-// 活动会话到达时自动展开。轮询每 0.8/3s 一次，计时不能被快照反复重置。
-test('idle bubble collapses, expands on pet click, and re-expands on activity', () => {
-  const harness = createHarness()
-  const idleSession = { sessionId: 's1', state: 'IDLE', message: '没有任务，我先眯一会儿', detail: 'dsh · 待机中', updatedAt: 1 }
-  harness.send({ ...base, state: 'IDLE', sessions: [idleSession] })
-  const stack = harness.elements.find((el) => el.className === 'rm2-pet-bubbles')
-  assert.ok(stack, 'bubble stack missing')
-  const collapsed = () => String(stack.className).includes('bubble-collapsed')
-
-  assert.equal(collapsed(), false, 'bubble starts expanded')
-  harness.flushTitleTimers()
-  assert.equal(collapsed(), true, 'idle bubble collapses after the idle window')
-
-  const dock = harness.elements.find((el) => el.title === '拖动我 · 点击互动 · 右键菜单')
-  assert.ok(dock, 'dock missing')
-  harness.click(dock)
-  assert.equal(collapsed(), false, 'clicking the pet expands the bubble')
-
-  harness.flushTitleTimers()
-  assert.equal(collapsed(), true, 'expanded idle bubble collapses again after the window')
-  harness.send({
-    ...base,
-    state: 'WORKING',
-    sessions: [{ ...idleSession, state: 'WORKING', phase: 'tool-call', message: '正在干活' }],
-  })
-  assert.equal(collapsed(), false, 'an active session auto-expands the bubble')
-})
-
-// 空闲收起受设置控制：0 与 120（旧 schema 边界）都表示常驻，不应收起。
-test('idle collapse honours the permanent bubbleIdleSec values', () => {
-  for (const sec of [0, 120]) {
-    const harness = createHarness()
-    const idleSession = { sessionId: 's1', state: 'IDLE', message: '没有任务，我先眯一会儿', detail: 'dsh · 待机中', updatedAt: 1 }
-    harness.send({ ...base, state: 'IDLE', bubbleIdleSec: sec, sessions: [idleSession] })
-    const stack = harness.elements.find((el) => el.className === 'rm2-pet-bubbles')
-    assert.ok(stack, 'bubble stack missing')
-    harness.flushTitleTimers()
-    assert.equal(String(stack.className).includes('bubble-collapsed'), false, sec + ' must mean permanent')
+  const dock = harness.elements.find((node) => node.title === '拖动我 · 点击互动 · 右键菜单')
+  dock.listeners.get('contextmenu')[0]({ preventDefault() {}, stopPropagation() {} })
+  const [scale, opacity] = harness.elements.filter((node) => node.className === 'rm2-pet-menu-slider')
+  assert.ok(opacity)
+  const writes = () => harness.fetches.filter(({ url }) => url.endsWith('/config')).map(({ options }) => JSON.parse(options.body))
+  for (const value of ['1.2', '1.5']) {
+    scale.value = value
+    scale.listeners.get('input')[0]()
   }
-})
-
-// 用量页只有单气泡可见、牌叠是 display:none：空闲计时器必须按「当前可见的气泡」
-// 判断，否则永远在 bubbleStack 的判空处 return，收起功能对用量页失效。
-test('idle collapse also fires on the usage-only page', () => {
-  const harness = createHarness()
-  const idleSession = { sessionId: 's1', state: 'IDLE', message: '没有任务，我先眯一会儿', detail: 'dsh · 待机中', updatedAt: 1 }
-  harness.send({
-    ...base,
-    state: 'IDLE',
-    showBubbleStatus: false,
-    showBubbleUsage: true,
-    bubbleIdleSec: 30,
-    sessions: [idleSession],
-  })
-  const single = harness.elements.find((el) => typeof el.className === 'string'
-    && el.className.includes('rm2-pet-bubble') && el.className.includes('top'))
-  assert.ok(single, 'usage single bubble missing')
+  assert.equal(image.style.width, '270px')
+  assert.deepEqual(writes(), [])
   harness.flushTitleTimers()
-  assert.equal(String(single.className).includes('bubble-collapsed'), true, 'usage bubble must collapse on idle')
+  assert.deepEqual(writes(), [{ scale: 1.5 }])
+  harness.send({ ...base, scale: 0.75, mirror: false })
+  assert.equal(image.style.width, '270px')
+  assert.equal(stack.style.zoom, '1.5')
+  assert.equal(image.style.transform, '')
+
+  for (let step = 0; step < 3; step++) dock.listeners.get('wheel')[0]({ deltaY: -1, preventDefault() {} })
+  assert.equal(image.style.width, '297px')
+  assert.equal(writes().length, 1)
+  harness.flushTitleTimers()
+  assert.deepEqual(writes(), [{ scale: 1.5 }, { scale: 1.65 }])
+  harness.send({ ...base, scale: 1.65 })
+  harness.send({ ...base, scale: 1.2 })
+  assert.equal(image.style.width, '216px')
 })
 
-
-// DSH Desktop 实测过同一渲染器里挂出两只网页宠物（各自 SSE/计时器都活着）：
-// 客户端的 apply 可能被调用多次。挂载必须幂等——第二次 apply 只能留下一只。
-test('a second client apply replaces the pet instead of stacking a duplicate', () => {
+test('状态和用量页按空闲设置收起，点击或任务恢复时重新展开', () => {
   const harness = createHarness()
-  assert.equal(harness.roots(), 1, 'one pet after the first apply')
-  harness.applyAgain()
-  assert.equal(harness.roots(), 1, 'the second apply must replace the previous pet')
-  harness.applyAgain()
-  assert.equal(harness.roots(), 1, 'apply must stay idempotent')
+  const idle = { ...base, state: 'IDLE' }
+  harness.send(idle)
+  const dock = harness.elements.find((node) => node.title === '拖动我 · 点击互动 · 右键菜单')
+  const stack = harness.elements.find((node) => node.className === 'rm2-pet-bubbles')
+  const balance = harness.elements.find((node) => node.className === 'rm2-pet-bubble top')
+  assert.doesNotMatch(stack.className, /bubble-collapsed/)
+  harness.flushTitleTimers()
+  assert.match(stack.className, /bubble-collapsed/)
+  harness.click(dock)
+  assert.doesNotMatch(stack.className, /bubble-collapsed/)
+  harness.flushTitleTimers()
+  assert.match(stack.className, /bubble-collapsed/)
+  harness.send({ ...base, state: 'WORKING', sessions: [{ sessionId: 'task', state: 'WORKING', message: '执行中' }] })
+  assert.doesNotMatch(stack.className, /bubble-collapsed/)
+  for (const bubbleIdleSec of [0, 120]) {
+    harness.send({ ...idle, bubbleIdleSec })
+    harness.flushTitleTimers()
+    assert.doesNotMatch(stack.className, /bubble-collapsed/, `常驻配置 ${bubbleIdleSec}`)
+  }
+  harness.send({ ...idle, showBubbleStatus: false, showBubbleUsage: true, bubbleIdleSec: 30 })
+  assert.equal(stack.style.display, 'none')
+  assert.notEqual(balance.style.display, 'none')
+  harness.flushTitleTimers()
+  assert.match(balance.className, /bubble-collapsed/)
 })

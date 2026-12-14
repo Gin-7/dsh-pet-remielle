@@ -441,6 +441,8 @@ export function infoHandler(req, res) {
     const needsReinstall = needsCleanReinstallFor(info.version)
     const cmd = needsReinstall
       ? '（版本低于 0.3.0：包名已变更，需彻底卸载后重新安装）'
+      : hooks.manager && info.mode !== 'link'
+        ? '在 DSH 插件页面检查版本并更新'
       : info.mode === 'link' && info.repoDir
         ? `cd /d "${info.repoDir}" && git pull`
         : info.profileDir
@@ -456,6 +458,7 @@ export function infoHandler(req, res) {
       repoDir: info.repoDir || null,
       needsCleanReinstall: needsReinstall,
       updateCommand: cmd,
+      updateSource: hooks.manager && info.mode !== 'link' ? 'plugin-manager' : 'legacy',
     })
   } catch (err) {
     json(res, 500, { ok: false, error: String(err && err.message ? err.message : err) })
@@ -472,6 +475,20 @@ export async function checkHandler(req, res) {
     return
   }
   try {
+    const info = hooks.resolveInstall()
+    if (hooks.manager && info.mode !== 'link') {
+      const list = await hooks.manager.listVersions(PKG, {})
+      if (list.status !== 'listed') {
+        json(res, 200, { ok: false, error: list.reason, updateSource: 'plugin-manager' })
+        return
+      }
+      const version = list.versions.find((entry) => entry.bundle && !entry.incompatible && !entry.deprecated && !entry.prerelease)
+      json(res, 200, {
+        ok: true, latest: version?.version ?? list.installed, notes: '',
+        updateSource: 'plugin-manager', needsCleanReinstall: false,
+      })
+      return
+    }
     const remote = await fetchRemoteLatest()
     if (!remote) {
       const reachable = await githubReachable()
@@ -504,12 +521,17 @@ export async function checkHandler(req, res) {
 //   未注入（单测/无桌面窗）则跳过。
 // - run / resolveInstall：测试注入假实现用。
 const hooks = {
+  manager: null,
   stopDesktopWindow: null,
   onUpdateSuccess: null,
   run,
   resolveInstall,
 }
 export function setSelfUpdateHooks(next = {}) {
+  if ('manager' in next) {
+    const manager = next.manager
+    hooks.manager = typeof manager?.listVersions === 'function' && typeof manager?.updateBundle === 'function' ? manager : null
+  }
   if ('stopDesktopWindow' in next) {
     hooks.stopDesktopWindow = typeof next.stopDesktopWindow === 'function' ? next.stopDesktopWindow : null
   }
@@ -549,6 +571,30 @@ export async function updateHandler(req, res) {
   // 都必须落成 500 响应——异步路由抛未处理拒绝会直接拖垮宿主进程
   try {
     const info = hooks.resolveInstall()
+    if (hooks.manager && info.mode !== 'link') {
+      let raw = ''
+      for await (const chunk of req) {
+        raw += chunk
+        if (raw.length > 8192) throw new Error('更新请求过大')
+      }
+      const requested = raw ? JSON.parse(raw).version : undefined
+      const list = await hooks.manager.listVersions(PKG, {})
+      if (list.status !== 'listed') throw new Error(list.reason)
+      const version = list.versions.find((entry) => entry.bundle && !entry.incompatible && !entry.deprecated
+        && (requested ? entry.version === requested : !entry.prerelease))
+      if (!version) throw new Error('没有可更新的兼容版本，请在 DSH 插件页面检查')
+      await quiesceDesktopWindow()
+      const answer = await hooks.manager.updateBundle(PKG, version.version, { registry: list.registry })
+      const result = answer.result
+      const ok = result.application === 'applied' || result.application === 'restart-required'
+      const diagnostic = result.error?.diagnostic || result.error?.message || result.error?.code
+      json(res, ok ? 200 : 500, {
+        ok, updateSource: 'plugin-manager', application: result.application,
+        output: ok ? `DSH 已更新 ${PKG}：${answer.from} → ${answer.to}。${result.application === 'restart-required' ? '重启 DSH 后生效。' : '已应用。'}`
+          : `${diagnostic || '更新失败'}${answer.restore ? `；原版本恢复状态：${answer.restore.application}` : ''}`,
+      })
+      return
+    }
     // 仅版本 < 0.3.0（包名已变更）需彻底卸载重装；>= 0.3.0 的 link 与 registry 安装
     // 都支持一键增量更新（link→git pull，registry→pnpm update --latest）。
     if (needsCleanReinstallFor(info.version)) {

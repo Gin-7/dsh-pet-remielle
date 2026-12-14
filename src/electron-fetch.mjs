@@ -34,6 +34,8 @@
  */
 
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import fsNode from 'node:fs'
 import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -45,6 +47,21 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 /** Electron major we target — a stock build in this range works on any OS. */
 export const ELECTRON_VERSION = '33.0.0'
+export const MAX_COMPRESSED_BYTES = 512 * 1024 * 1024
+export const DOWNLOAD_TOTAL_TIMEOUT_MS = 5 * 60 * 1000
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 30 * 1000
+const MAX_REDIRECTS = 5
+export const ELECTRON_DOWNLOAD_HOSTS = Object.freeze([
+  'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'registry.npmmirror.com', 'cdn.npmmirror.com',
+])
+export const ELECTRON_ARTIFACT_SHA256 = Object.freeze({
+  'win32-x64': '52bbe826b5e9d0dc779321866043d310aa8072d44ef3c05d7cdd3c4a69228fa0',
+  'win32-arm64': '781209a26586dcb1e545335dc451479424e94407f73cc25696f0035a31273323',
+  'linux-x64': '497ff71b2cacfc0a001fcfd3d852fd758e20604622ddfa2932dc32074c48af66',
+  'linux-arm64': '6c321b5f8f8fc694c09f6c904ad0a40a0eff1b84b2b771f6eae292e197e3a8c1',
+  'darwin-x64': '945a07cec9eb2bdfa6a7ae6971f1df564447a5eeea3d533abae3ef5eac1966a1',
+  'darwin-arm64': '75f3267e5517bb35cbfc11f2d5673947cfa8a510dc3a78c46356a948650027f2',
+})
 
 /**
  * 运行时缓存目录（插件包外）。插件更新只替换包内文件，缓存放在用户缓存目录，
@@ -169,6 +186,8 @@ export function requiredRuntimeFiles(platform = process.platform) {
  */
 export function isUsableElectronRoot(root, platform = process.platform) {
   const fs = asarSafeFs()
+  const version = resolve(root, 'version')
+  if (fs.existsSync(version) && String(fs.readFileSync(version, 'utf8')).trim() !== ELECTRON_VERSION) return false
   for (const rel of requiredRuntimeFiles(platform)) {
     if (requiredFilePresent(fs, resolve(root, rel), rel)) continue
     return false
@@ -239,7 +258,11 @@ export async function ensureElectronRuntime({
   platform = process.platform,
   arch = process.arch,
   env = process.env,
+  artifactSha256 = ELECTRON_ARTIFACT_SHA256[`${platform}-${arch}`],
+  limits = {},
+  allowedHosts = ELECTRON_DOWNLOAD_HOSTS,
 } = {}) {
+  if (!/^[a-f0-9]{64}$/i.test(artifactSha256 || '')) throw new Error(`不支持的 Electron 平台/架构：${platform}-${arch}`)
   // 默认装到包外缓存；显式 vendorDir 仍支持（测试/自定义安装位置）。
   const cachedRoot = runtimeCacheDir({ platform, arch, env })
   const targetDir = vendorDir ?? cachedRoot
@@ -285,7 +308,13 @@ export async function ensureElectronRuntime({
         const label = `(${i + 1}/${mirrors.length})`
         onProgress?.(`正在下载 Electron ${ELECTRON_VERSION} ${label}…`)
         try {
-          await downloadFile(url, zip, onProgress && ((p) => onProgress(`正在下载 Electron ${ELECTRON_VERSION} ${label}：${p}`)), fetchImpl)
+          await downloadFile(url, zip, onProgress && ((p) => onProgress(`正在下载 Electron ${ELECTRON_VERSION} ${label}：${p}`)), fetchImpl, {
+            expectedSha256: artifactSha256,
+            allowedHosts,
+            maxBytes: limits.maxCompressedBytes,
+            totalTimeoutMs: limits.totalTimeoutMs,
+            idleTimeoutMs: limits.idleTimeoutMs,
+          })
           break
         } catch (error) {
           lastError = error
@@ -397,35 +426,109 @@ function pruneOldRuntimeCaches(targetDir, platform) {
 }
 
 /** Stream a URL to disk with a rough percent progress. */
-async function downloadFile(url, dest, onProgress, fetchImpl = fetch) {
-  const res = await fetchImpl(url, { redirect: 'follow' })
+async function downloadFile(url, dest, onProgress, fetchImpl = fetch, {
+  expectedSha256,
+  expectedSize,
+  allowedHosts = ELECTRON_DOWNLOAD_HOSTS,
+  maxBytes = MAX_COMPRESSED_BYTES,
+  totalTimeoutMs = DOWNLOAD_TOTAL_TIMEOUT_MS,
+  idleTimeoutMs = DOWNLOAD_IDLE_TIMEOUT_MS,
+} = {}) {
+  const deadline = Date.now() + totalTimeoutMs
+  const res = await withTimeout(fetchWithRedirects(url, fetchImpl, allowedHosts, deadline), totalTimeoutMs, '下载总时限已到')
   if (!res.ok || !res.body) {
     throw new Error(`HTTP ${res.status} ${res.statusText}`)
   }
   const total = Number(res.headers.get('content-length') || 0)
+  if (!Number.isFinite(total) || total < 0) throw new Error('下载响应的 Content-Length 无效')
+  if (total > maxBytes) throw new Error(`压缩包超过 ${maxBytes} 字节限制`)
+  if (expectedSize && total > 0 && total !== expectedSize) throw new Error('下载大小与官方 manifest 不符')
   let received = 0
+  const hash = createHash('sha256')
   const out = createWriteStream(dest)
+  // Keep a listener installed even when the response body fails before the
+  // first drain/end wait; otherwise destroy() can surface an uncaught error.
+  let writeError
+  out.on('error', (error) => { writeError = error })
   const reader = res.body.getReader()
+  let complete = false
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error('下载总时限已到')
+      const { done, value } = await readWithTimeout(reader, Math.min(idleTimeoutMs, remaining), '下载空闲超时')
       if (done) break
-      if (!out.write(Buffer.from(value))) {
-        await new Promise((r) => out.once('drain', r))
-      }
+      if (!value || value.length === 0) continue
       received += value.length
+      if (received > maxBytes) throw new Error(`压缩包超过 ${maxBytes} 字节限制`)
+      hash.update(value)
+      if (!out.write(Buffer.from(value))) {
+        await withTimeout(once(out, 'drain'), Math.min(idleTimeoutMs, Math.max(1, deadline - Date.now())), '写入下载文件超时')
+      }
       if (onProgress && total > 0) onProgress(`${Math.round((received / total) * 100)}%`)
     }
-    await new Promise((resolveFinish, rejectFinish) => {
+    if (writeError) throw writeError
+    await withTimeout(new Promise((resolveFinish, rejectFinish) => {
       out.once('error', rejectFinish)
-      out.end(() => resolveFinish())
-    })
+      out.end(() => { out.removeListener('error', rejectFinish); resolveFinish() })
+    }), Math.min(idleTimeoutMs, Math.max(1, deadline - Date.now())), '写入下载文件超时')
+    complete = true
   } finally {
     reader.releaseLock?.()
+    if (!complete) out.destroy()
   }
-  // Fail loudly on a truncated/zero-length download rather than feeding a
-  // corrupt zip to the unzip step.
+  if (total > 0 && received !== total) throw new Error('下载内容长度与 Content-Length 不符')
   if (received === 0) throw new Error('下载内容为空')
+  const actualSha256 = hash.digest('hex')
+  if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
+    throw new Error(`下载 SHA-256 校验失败：${actualSha256}`)
+  }
+  return { bytes: received, sha256: actualSha256 }
+}
+
+function validateDownloadUrl(raw, allowedHosts) {
+  let url
+  try { url = new URL(raw) } catch { throw new Error(`下载 URL 无效：${raw}`) }
+  if (url.protocol !== 'https:') throw new Error('下载重定向必须使用 HTTPS')
+  const hosts = new Set([...allowedHosts].map((host) => String(host).toLowerCase()))
+  if (!hosts.has(url.hostname.toLowerCase())) throw new Error(`下载 URL 主机不在 allowlist：${url.hostname}`)
+  return url
+}
+
+async function fetchWithRedirects(startUrl, fetchImpl, allowedHosts, deadline) {
+  let current = validateDownloadUrl(startUrl, allowedHosts)
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('下载总时限已到')
+    const res = await withTimeout(fetchImpl(String(current), { redirect: 'manual' }), remaining, '下载总时限已到')
+    const status = Number(res.status)
+    if (status >= 300 && status < 400) {
+      const location = res.headers?.get?.('location') || res.headers?.get?.('Location')
+      if (!location) throw new Error('下载重定向缺少 Location')
+      if (hop === MAX_REDIRECTS) throw new Error('下载重定向次数过多')
+      current = validateDownloadUrl(new URL(location, current).toString(), allowedHosts)
+      continue
+    }
+    return res
+  }
+  throw new Error('下载重定向次数过多')
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => rejectPromise(new Error(message)), Math.max(1, timeoutMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    Promise.resolve(promise).then((value) => { clearTimeout(timer); resolvePromise(value) }, (error) => { clearTimeout(timer); rejectPromise(error) })
+  })
+}
+
+async function readWithTimeout(reader, timeoutMs, message) {
+  try {
+    return await withTimeout(reader.read(), timeoutMs, message)
+  } catch (error) {
+    try { await reader.cancel?.() } catch { /* ignore */ }
+    throw error
+  }
 }
 
 /**

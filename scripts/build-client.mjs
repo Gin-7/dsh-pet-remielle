@@ -13,7 +13,6 @@ import { fileURLToPath } from 'node:url'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const outFile = resolve(root, 'lib', 'client.js')
 const pkgFile = resolve(root, 'package.json')
-const pluginId = 'dsh-pet-remielle'
 
 /**
  * 读 src 下的源码段并把行尾归一化成 LF。
@@ -37,10 +36,11 @@ const gifFrame = readSrc('gif-frame.cjs')
 const bubbleTitle = readSrc('bubble-title.cjs')
 // release 说明的 markdown 渲染（设置页「关于」与更新卡共用）：纯函数，网页端独占
 const markdown = readSrc('markdown.cjs')
-const { version } = JSON.parse(readFileSync(pkgFile, 'utf8'))
+const { name: pluginId, version } = JSON.parse(readFileSync(pkgFile, 'utf8'))
 const banner = `window.__ModuleLoader__.load({ id: ${JSON.stringify(pluginId)}, factory: (require) => {
 const module = { exports: {} }
 const exports = module.exports
+const RM_PLUGIN_PACKAGE = ${JSON.stringify(pluginId)}
 const RM_PLUGIN_VERSION = ${JSON.stringify(String(version || '0.0.0'))}
 `
 const footer = 'return module.exports\n} })'

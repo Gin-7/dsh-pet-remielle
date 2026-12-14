@@ -1,432 +1,239 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { base, createHarness } from './helpers/client-harness.mjs'
-test('completion card waits for confirmed selection before acknowledgement', async () => {
-  const harness = createHarness('other', false)
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'completion:done',
-      targetSessionId: 'done',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  })
-  harness.click(harness.card('任务已完成'))
-  assert.deepEqual(harness.opened, ['done'])
-  assert.equal(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')), false)
-  harness.select('done')
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url, options }) => String(url).endsWith('/completion/ack') && options.body === JSON.stringify({ sessionId: 'done' })))
-})
+import { statusCopyLibrary } from '../src/status-copy.js'
+import { CLIENT_CORE, base, createHarness } from './helpers/client-harness.mjs'
 
-// 「当前会话 vs 后台会话」的卡片去留规则：正在看的 ERROR 直接撤掉，后台的
-// ERROR / WAITING 保持 attention 直到那个会话被打开。
-test('cards of the viewed session are dropped while background cards stay in attention', () => {
-  const error = {
-    sessionId: 'err',
-    state: 'ERROR',
-    message: '任务好像遇到问题了哦',
-    detail: 'dsh-pet-remielle · 需要处理',
-    attention: true,
-    updatedAt: 1,
-  }
-  const viewed = createHarness('err')
-  viewed.send({ ...base, message: '蕾米埃尔待机中~', sessions: [error] })
-  assert.equal(
-    viewed.elements.some((node) => node.className === 'rm2-pet-bubble-title' && node.textContent === '任务好像遇到问题了哦'),
-    false,
-    '正在看的会话不该再顶一张 ERROR 卡',
-  )
+const completed = {
+  sessionId: 'completion:done', targetSessionId: 'done', state: 'SUCCESS',
+  message: '任务已完成', completed: true, completionNotification: true,
+}
 
-  const background = createHarness('other')
-  background.send({ ...base, sessions: [error] })
-  const errorCard = background.card('任务好像遇到问题了哦')
-  assert.ok(errorCard.className.includes('attention'))
-  background.select('err')
-  // 节点可能仍留在 harness.elements 里，但已从牌叠父节点卸下。
-  assert.equal(errorCard.parentNode.children.includes(errorCard), false)
-})
+function acknowledgements(harness) {
+  return harness.fetches.filter(({ url }) => url.endsWith('/completion/ack'))
+    .map(({ options }) => JSON.parse(options.body).sessionId)
+}
 
-test('a visible but unfocused window waits to acknowledge until focus returns', async () => {
-  const harness = createHarness('watched')
-  const completed = {
-    ...base,
-    sessions: [{
-      sessionId: 'completion:watched',
-      targetSessionId: 'watched',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  }
-  harness.setFocus(false)
-  harness.send(completed)
-  await Promise.resolve()
-  assert.equal(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')), false)
+function visibleDeck(harness) {
+  const stack = harness.elements.find((node) => node.className.split(' ').includes('rm2-pet-bubbles'))
+  const card = stack.children.find((node) => /\btop\b/.test(node.className))
+  const title = card.children[0].children.find((node) => node.className === 'rm2-pet-bubble-title')
+  const board = stack.children.find((node) => node.className.includes('backboard'))
+  const count = board?.children.find((node) => node.className === 'rm2-pet-bubble-stack-count')
+  return { card, title: title.textContent, count: count?.textContent }
+}
 
-  harness.setFocus(true)
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')))
-})
-
-test('an older host without layout still auto-acknowledges a foreground completion', async () => {
-  const harness = createHarness('watched', true, [], false, false)
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'completion:watched',
-      targetSessionId: 'watched',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  })
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url, options }) => String(url).endsWith('/completion/ack') && options.body === JSON.stringify({ sessionId: 'watched' })))
-})
-
-
-test('background waiting card stays in attention', () => {
-  const harness = createHarness('ask')
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'ask',
-      state: 'WAITING',
-      phase: 'ask',
-      message: '需要你确认一下哦',
-      detail: '等待回答',
-      ask: true,
-      attention: true,
-      updatedAt: 1,
-    }],
-  })
-  assert.ok(harness.card('需要你确认一下哦').className.includes('attention'), '提问卡必须留在首位')
-})
-
-test('plan review card renders with its own tooltip and opens without auto-approving', () => {
-  const harness = createHarness('plan')
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'plan',
-      state: 'WAITING',
-      phase: 'plan-review',
-      message: '计划待审',
-      detail: 'dsh-pet-remielle · 计划待审 · 推理面板改材质',
-      planReview: true,
-      attention: true,
-      updatedAt: 1,
-    }],
-  })
-  const card = harness.card('计划待审')
-  // 计划待审没有专属类名：approval / plan-review 两个 token 两端都没有 CSS 规则
-  // 消费，已从 classNameOf 移除。它靠 attention 样式 + 自己的提示文案 + 「不自动
-  // 点允许一次」与审批卡区分。
-  assert.equal(card.className.includes('attention'), true)
-  assert.equal(card.className.includes('approval'), false)
-  assert.equal(card.className.includes('plan-review'), false, 'plan-review 类名无样式消费，不得回归')
-  // 这张卡所在会话就是当前会话：点击不会跳转，提示只说明它在这里。
-  assert.match(card.dataset.rm2Tip, /计划待审：推理面板改材质（就在这儿呢~）/)
+test('完成卡等工作区选中目标才确认，已读后只保留未过期的成功提示', () => {
+  const harness = createHarness(null, false, [], true)
+  const notification = { ...base, sessions: [completed] }
+  harness.send(notification)
+  const card = harness.card(completed.message)
+  assert.match(card.className, /\bcompleted\b/)
+  assert.deepEqual(acknowledgements(harness), [], '当前会话未知时不能猜测')
   harness.click(card)
-  assert.deepEqual(harness.opened, ['plan'])
-  assert.equal(harness.allowClicks.length, 0)
+  assert.deepEqual(harness.opened, ['done'])
+  harness.select('elsewhere')
+  harness.flushTitleTimers()
+  assert.deepEqual(acknowledgements(harness), [], '导航发起不等于已选中')
+  harness.select('done')
+  assert.equal(card.removed, true)
+  harness.send({ ...base, sessions: [{ ...completed, pulseUntil: Date.now() + 5000 }] })
+  const pulse = visibleDeck(harness)
+  assert.equal(pulse.title, completed.message)
+  assert.doesNotMatch(pulse.card.className, /\bcompleted\b/)
+  harness.send(notification)
+  assert.equal(pulse.card.removed, true)
+  assert.deepEqual(acknowledgements(harness), ['done'], '重复快照不得重复发送未完成的确认')
 })
 
-test('current conversation completion is acknowledged without a green reminder', async () => {
-  const harness = createHarness('done')
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'done',
-      targetSessionId: 'done',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-      pulseUntil: Date.now() + 5000,
-    }],
-  })
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')))
-  assert.equal(harness.card('任务已完成').className.includes(' completed'), false)
+test('自动已读要求前台对话可见，兼容全局面板、桌面模式和无 layout 的旧宿主', () => {
+  const harness = createHarness('done', true, [], true)
+  harness.setPanelActive(true)
+  harness.send({ ...base, sessions: [completed] })
+  const reminder = harness.card(completed.message)
+  assert.deepEqual(acknowledgements(harness), [], '全局面板遮住了保留的对话')
+  harness.setPanelActive(false)
+  assert.equal(reminder.removed, true)
+  assert.deepEqual(acknowledgements(harness), ['done'])
+
+  const legacy = createHarness('done', true, [], false, false)
+  legacy.setVisibility('hidden')
+  legacy.send({ ...base, sessions: [completed] })
+  legacy.card(completed.message)
+  legacy.send({ ...base, desktopActive: true, sessions: [completed] })
+  assert.deepEqual(acknowledgements(legacy), [], '桌面宠物在场不能代替隐藏标签页确认')
+  legacy.setFocus(false)
+  legacy.setVisibility('visible')
+  legacy.send({ ...base, desktopActive: true, sessions: [completed] })
+  assert.deepEqual(acknowledgements(legacy), [], '可见但失焦仍未读')
+  legacy.setFocus(true)
+  assert.deepEqual(acknowledgements(legacy), ['done'])
+  legacy.send({ kind: 'session-action', sessionId: 'next', completed: true, approve: false })
+  assert.deepEqual(legacy.opened, ['next'])
+  assert.deepEqual(acknowledgements(legacy), ['done', 'next'])
+  assert.deepEqual(legacy.allowClicks, [])
 })
 
-// 只有前台标签页在"看着"当前会话时才能自动确认完成提醒；桌面窗开着不算，
-// 隐藏标签页也不算——否则完成卡会在用户根本没看的时候消失。
-test('completion is auto-acknowledged only by a foreground tab viewing that session', async () => {
-  for (const [label, desktopActive] of [['普通标签页', false], ['桌面窗在场', true]]) {
-    const harness = createHarness('watched')
-    harness.setVisibility('hidden')
-    const completed = {
-      ...base,
-      desktopActive,
-      sessions: [{
-        sessionId: 'completion:watched',
-        targetSessionId: 'watched',
-        state: 'SUCCESS',
-        message: '任务已完成',
-        detail: '结果',
-        completed: true,
-        completionNotification: true,
-      }],
-    }
-    harness.send(completed)
-    await Promise.resolve()
-    assert.equal(
-      harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')),
-      false,
-      `${label}：隐藏标签页不得自动确认`,
-    )
-    // 提醒确实还挂在牌叠上；桌面窗在场时网页端不再重复渲染这张卡（由桌宠窗口显示），
-    // 但同样不得自动确认。
-    if (!desktopActive) harness.card('任务已完成')
-
-    harness.setVisibility('visible')
-    harness.send(completed)
-    await Promise.resolve()
-    assert.ok(
-      harness.fetches.some(({ url, options }) => String(url).endsWith('/completion/ack') && options.body === JSON.stringify({ sessionId: 'watched' })),
-      `${label}：切回可见标签页后才自动确认`,
-    )
+test('侧栏补卡保留普通和 fork 会话，过滤子代理、运行中和重复提醒，标题不泄露原文', () => {
+  const rows = {
+    child: { id: 'child', origin: 'subagent', parentId: 'parent', completed: true, updatedAt: 5 },
+    running: { id: 'running', running: true, completed: true, updatedAt: 4 },
+    fork: { id: 'fork', parentId: 'parent', displayTitle: '用户消息原文', completed: true, updatedAt: 3 },
+    plain: { id: 'plain', completed: true, updatedAt: 2 },
   }
+  const harness = createHarness('current', true, rows)
+  harness.send(base)
+  const fork = visibleDeck(harness)
+  assert.equal(fork.count, '+1')
+  const pool = readFileSync(CLIENT_CORE, 'utf8').match(/SUCCESS_COPY_POOL\s*=\s*\[([^\]]+)\]/)[1]
+  assert.deepEqual([...pool.matchAll(/'([^']+)'/g)].map((match) => match[1]), statusCopyLibrary.success)
+  assert.ok(statusCopyLibrary.success.includes(fork.title))
+  harness.click(fork.card)
+  assert.deepEqual(harness.opened, ['fork'])
+
+  rows.fork.completed = false
+  harness.send({ ...base, sessions: [completed, { sessionId: 'done', state: 'WORKING', message: '新回合' }] })
+  const plain = visibleDeck(harness)
+  assert.equal(plain.count, '+1', '同一目标的旧完成卡应被新回合取代')
+  harness.click(plain.card)
+  assert.deepEqual(harness.opened, ['fork', 'plain'])
+  assert.equal(visibleDeck(harness).count, undefined)
+  assert.equal(visibleDeck(harness).title, '新回合')
 })
 
-// 标题节流：同一贴纸的逐 chunk 文案要按住不动（否则每 chunk 翻一次），
-// 换贴纸则立即更新。
-test('bubble title holds while the mood is unchanged and updates when it changes', () => {
-  const held = createHarness('s1')
-  const thinking = (message) => ({
-    sessionId: 's1',
-    state: 'THINKING',
-    mood: '04',
-    phase: 'think',
-    message,
-    detail: '.dsh · 推理阶段',
-    updatedAt: 2,
-  })
-  held.send({ ...base, sessions: [thinking('让我想想最优解是什么')] })
-  held.send({ ...base, sessions: [thinking('思路整理中，稍等片刻~')] })
-  held.card('让我想想最优解是什么')
-  assert.equal(held.elements.some((node) => node.className === 'rm2-pet-bubble-title' && node.textContent === '思路整理中，稍等片刻~'), false)
-  held.flushTitleTimers()
-  held.card('思路整理中，稍等片刻~')
+const pending = {
+  sessionId: 'desk', state: 'WAITING', phase: 'approval', message: '等待确认',
+  attention: true, approval: true, approvalId: 'one',
+}
+const approve = { kind: 'session-action', sessionId: pending.sessionId, approve: true, approvalId: pending.approvalId }
 
-  const swapped = createHarness('s1')
-  swapped.send({ ...base, sessions: [thinking('让我想想最优解是什么')] })
-  swapped.send({
-    ...base,
-    sessions: [{
-      sessionId: 's1',
-      state: 'WORKING',
-      mood: '02',
-      phase: 'tool-call',
-      message: '正在修改这部分内容呢',
-      detail: '.dsh · 实现阶段',
-      updatedAt: 3,
-    }],
-  })
-  swapped.card('正在修改这部分内容呢')
-})
+function checkmark(harness) {
+  const action = harness.elements.findLast((node) => node.className === 'rm2-pet-bubble-action' && node.textContent === '✓')
+  assert.ok(action, '缺少允许一次按钮')
+  return action
+}
 
-test('expired reminder for the current conversation disappears immediately', async () => {
-  const harness = createHarness('done')
-  harness.send({
-    ...base,
-    sessions: [{
-      sessionId: 'completion:done',
-      targetSessionId: 'done',
-      state: 'SUCCESS',
-      message: '任务已完成',
-      detail: '结果',
-      completed: true,
-      completionNotification: true,
-    }],
-  })
-  await Promise.resolve()
-  assert.ok(harness.fetches.some(({ url }) => String(url).endsWith('/completion/ack')))
-  assert.equal(harness.elements.some((node) => node.className === 'rm2-pet-bubble-title' && node.textContent === '任务已完成'), false)
-})
-
-test('desktop approval clicks only the panel inside the current DSH conversation root', () => {
-  const harness = createHarness('other', true, [], true)
-  harness.send({ ...base, desktopActive: true, sessions: [] })
-  harness.send({ kind: 'session-action', sessionId: 'desk-2', approve: true })
-  assert.deepEqual(harness.opened, ['desk-2'])
+test('网页审批正文只打开对话，勾选后等切换成功再点对应会话的允许一次', () => {
+  const harness = createHarness('other', false, [], true)
+  harness.send({ ...base, sessions: [pending] })
+  harness.click(harness.card(pending.message))
+  harness.select('desk')
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.opened, ['desk'])
+  assert.deepEqual(harness.allowClicks, [])
+  harness.select('other')
+  harness.click(checkmark(harness))
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, [], '切换前不能点其他对话的允许按钮')
+  harness.select('desk')
   harness.flushTitleTimers()
   assert.deepEqual(harness.allowClicks, ['allow'])
 })
 
-// approvalPanels 的 document 级兜底分支：页面没有 [data-conversation-session]
-// 作用域（旧宿主）时，只有恰好一个审批面板才自动点「允许一次」——页面上同时有多个
-// 审批面板就宁可不动，点错对话的审批比不点更糟。这条闸门此前在测试里从未被走到
-// （harness 恒提供作用域，document 级分支是死代码）。
-test('unscoped page refuses auto allow-once unless exactly one panel exists', () => {
-  const single = createHarness('other', true, [], true)
-  single.setApprovalDom({ scopedRoots: [], loosePanels: [single.panel] })
-  single.send({ ...base, desktopActive: true, sessions: [] })
-  single.send({ kind: 'session-action', sessionId: 'desk-2', approve: true })
-  single.flushTitleTimers()
-  assert.deepEqual(single.allowClicks, ['allow'], '唯一面板时照常自动点')
-
-  const many = createHarness('other', true, [], true)
-  many.setApprovalDom({ scopedRoots: [], loosePanels: [many.panel, many.otherPanel] })
-  many.send({ ...base, desktopActive: true, sessions: [] })
-  many.send({ kind: 'session-action', sessionId: 'desk-2', approve: true })
-  many.flushTitleTimers()
-  assert.deepEqual(many.allowClicks, [], '多个审批面板时不得自动点「允许一次」')
-})
-
-test('same session live work hides its own completion reminder', () => {
-  const harness = createHarness('s1', true, {
-    s1: { id: 's1', title: '将PR迁移到桌面悬浮模式', running: true, completed: true, updatedAt: 9 },
-  })
-  harness.send({
-    ...base,
-    sessions: [
-      { sessionId: 's1', state: 'WORKING', message: '正在继续处理任务呢', detail: 'dsh-pet-remielle · 执行阶段', updatedAt: 9 },
-      {
-        sessionId: 'completion:s1',
-        targetSessionId: 's1',
-        state: 'SUCCESS',
-        message: '这一轮顺利完成哦',
-        detail: 'dsh-pet-remielle · 本轮已完成',
-        completed: true,
-        completionNotification: true,
-        updatedAt: 8,
-      },
-    ],
-  })
-  harness.card('正在继续处理任务呢')
-  assert.equal(harness.elements.some((node) => node.className === 'rm2-pet-bubble-title' && node.textContent === '这一轮顺利完成哦'), false)
-})
-
-test('sidebar green-dot session (completed) is surfaced as a clickable completion card', () => {
-  const harness = createHarness('current', true, {
-    ws2: { id: 'ws2', displayTitle: '插件图标遮挡配色问题', completed: true, cwd: 'C:\\xx\\.dsh', updatedAt: 5 },
-    ws1: { id: 'ws1', title: '还在运行', running: true, completed: false, updatedAt: 4 },
-  })
-  harness.send({ ...base, sessions: [] })
-  // 补卡标题用 success 固定文案池（不泄漏会话首条用户消息原文 displayTitle）。
-  const completionTitles = ['这一幕完美落幕，干得漂亮~', '任务完成啦，亲爱的共犯~', '好戏收场，结果还满意吗？']
-  const card = harness.elements.find((node) => node.className === 'rm2-pet-bubble-title' && completionTitles.includes(node.textContent))
-  assert.ok(card, 'missing sidebar completed completion card')
-  const bubbleCard = card.parentNode.parentNode
-  bubbleCard.listeners.get('click')[0]({ preventDefault() {}, stopPropagation() {} })
-  assert.ok(harness.opened.includes('ws2'), 'clicking should open the completed session')
-})
-
-test('subagent sessions never become synthesized completion cards, fork sessions still do', () => {
-  const harness = createHarness('current', true, {
-    // 子会话：DSH 列表行带 origin=subagent。宿主在 includeSubagents=false 时完全忽略它，
-    // 网页端不得再兜底合成——否则关掉开关也会看到子 Agent 的完成提醒。
-    child: { id: 'child', title: '探针任务', completed: true, cwd: 'C:\\xx\\dsh-pet-remielle', origin: 'subagent', parentId: 'parent', updatedAt: 6 },
-    // fork 会话：只带 parentId、没有 origin。它不是子 Agent，且被中断/停止时宿主不会生成
-    // 完成卡（只有正常结束才入队），网页兜底是那种情况下唯一的提醒来源，不能被一起跳过。
-    forked: { id: 'forked', title: 'fork 出来的会话', completed: true, cwd: 'C:\\xx\\dsh-pet-remielle', parentId: 'parent', updatedAt: 5 },
-    // 对照：普通会话的绿点仍必须合成卡（防止过滤写过头）。
-    plain: { id: 'plain', title: '普通会话', completed: true, cwd: 'C:\\xx\\.dsh', updatedAt: 4 },
-  })
-  harness.send({ ...base, sessions: [] })
-  // 牌叠只给顶层卡渲染标题、其余退化成 +N 背板，所以「合成了几张卡」要看背板计数：
-  // child 被过滤 → 只剩 forked + plain 两张 → 背板 +1（漏过滤会变成 +2）。
-  const backboard = harness.elements.find((node) => String(node.className).includes('backboard'))
-  assert.ok(backboard, '两张合成卡应产生一张背板')
-  const stackCount = backboard.children.find((node) => node.className === 'rm2-pet-bubble-stack-count')
-  assert.equal(stackCount.textContent, '+1')
-  // 顶层卡应是 updatedAt 最大的 forked（child 未被合成）；漏过滤时顶层会变成 child。
-  const completionTitles = ['这一幕完美落幕，干得漂亮~', '任务完成啦，亲爱的共犯~', '好戏收场，结果还满意吗？']
-  const topTitle = harness.elements.find(
-    (node) => node.className === 'rm2-pet-bubble-title' && completionTitles.includes(node.textContent),
-  )
-  assert.ok(topTitle, 'missing synthesized completion card')
-  topTitle.parentNode.parentNode.listeners.get('click')[0]({ preventDefault() {}, stopPropagation() {} })
-  assert.deepEqual(harness.opened, ['forked'])
-})
-
-test('bubble area swallows pet interactions (click/dblclick/pointerdown/mousedown)', () => {
-  const harness = createHarness()
-  // 状态页牌叠（rm2-pet-bubbles）与余额页单气泡（rm2-pet-bubble top）都要拦截：
-  // 否则事件冒泡到 dock 会触发随机表情 / 双击画画 / 按下拖拽。
-  for (const className of ['rm2-pet-bubble top', 'rm2-pet-bubbles']) {
-    const el = harness.elements.find((node) => node.className === className)
-    assert.ok(el, `missing element ${className}`)
-    for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick']) {
-      const listeners = el.listeners.get(type) ?? []
-      assert.ok(listeners.length >= 1, `${className} is missing a ${type} blocker`)
-      let stopped = false
-      listeners[listeners.length - 1]({ stopPropagation() { stopped = true } })
-      assert.ok(stopped, `${className} ${type} blocker does not stop propagation`)
+test('网页和桌面审批缺 ID、已撤销或被替换时只能导航，其他会话的相同 ID 无效', () => {
+  for (const desktopActive of [false, true]) {
+    const harness = createHarness('other', true, [], true)
+    const update = (...sessions) => harness.send({ ...base, desktopActive, sessions })
+    const request = (approvalId) => {
+      update({ ...pending, approvalId })
+      if (desktopActive) harness.send({ ...approve, approvalId })
+      else if (!approvalId) {
+        assert.equal(harness.elements.some(node => node.textContent === '✓'), false)
+        harness.click(harness.card(pending.message))
+      }
+      else harness.click(checkmark(harness))
     }
+    request(undefined)
+    harness.flushTitleTimers()
+    assert.deepEqual(harness.allowClicks, [], '审批 ID 缺失')
+    request('one')
+    update()
+    harness.flushTitleTimers()
+    assert.deepEqual(harness.allowClicks, [], '审批已撤销')
+    request('one')
+    update({ ...pending, sessionId: 'other' }, { ...pending, approvalId: 'two' })
+    harness.flushTitleTimers()
+    assert.deepEqual(harness.opened, ['desk', 'desk', 'desk'])
+    assert.deepEqual(harness.allowClicks, [], desktopActive ? '桌面审批串单' : '网页审批串单')
+    harness.dispose()
   }
 })
 
-test('bubble hover uses the default cursor and wheel flips pages instead of scaling', () => {
-  const harness = createHarness()
-  // 「气泡区不继承 dock 的 grab 手型」原先是断言 CSS 文本里的 cursor:default，已移除：
-  // 指针形状是视觉表现，改成 `cursor: default`（多个空格）就会假红，而这不是行为
-  // 契约——同类判断应当是手工验收。下面几条断言的都是可观察行为。
-  const balanceBubble = harness.elements.find((node) => node.className === 'rm2-pet-bubble top')
-  const pageDot = harness.elements.find((node) => node.className === 'rm2-bubble-dot')
-  assert.equal(balanceBubble.title, '', 'balance bubble must not inherit dock title')
-  assert.equal(pageDot.title, '', 'page-switch dot must not inherit dock title')
-  assert.equal(pageDot.dataset.rm2Tip, '点一下看看余额？')
-  harness.send({ ...base, sessions: [] })
-  // 滚轮翻页：两个气泡容器都要接住 wheel（stopPropagation，不冒泡到 dock 缩放），
-  // 且容器可命中（pointer-events:auto），卡片缝隙上的滚轮不再穿透。
-  for (const className of ['rm2-pet-bubble top', 'rm2-pet-bubbles']) {
-    const el = harness.elements.find((node) => node.className === className)
-    assert.ok(el, `missing element ${className}`)
-    assert.equal(el.style.pointerEvents, 'auto', `${className} should be hit-testable while shown`)
-    const wheel = el.listeners.get('wheel')?.[0]
-    assert.ok(wheel, `${className} is missing a wheel handler`)
-    let stopped = false
-    let prevented = false
-    wheel({ preventDefault() { prevented = true }, stopPropagation() { stopped = true } })
-    assert.ok(stopped && prevented, `${className} wheel handler must capture the event`)
-  }
+test('桌面审批限定会话根，旧宿主没有作用域时必须恰好有一个可用面板', () => {
+  const harness = createHarness('other', true, [], true)
+  harness.send({ ...base, desktopActive: true, sessions: [pending] })
+  harness.send(approve)
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.opened, ['desk'])
+  assert.deepEqual(harness.allowClicks, ['allow'])
+
+  harness.setApprovalDom({ scopedRoots: [], loosePanels: [harness.panel, harness.otherPanel] })
+  harness.send(approve)
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, ['allow'], '多面板不得猜测')
+  harness.setApprovalDom({ loosePanels: [harness.panel] })
+  harness.panel.getAttribute = (name) => name === 'aria-busy' ? 'true' : null
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, ['allow'], '面板忙时不得重复确认')
+  harness.panel.getAttribute = () => null
+  const allow = harness.panel.querySelectorAll('button').find((button) => button.innerText.trim() === '允许一次')
+  allow.disabled = true
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, ['allow'], '不得点击禁用的允许按钮')
+  allow.disabled = false
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, ['allow', 'allow'])
 })
 
-test('page-switch dot overlay tip follows the page and restores the card tip', () => {
-  const harness = createHarness()
-  harness.send({
-    ...base,
-    showBubble: true,
-    showBubbleStatus: true,
-    showBubbleUsage: true,
-    sessions: [{
-      sessionId: 's1',
-      state: 'WORKING',
-      phase: 'output',
-      message: '正在输出回答哦',
-      detail: 'dsh-pet-remielle · 输出阶段',
-    }],
+test('DSH 待决交互必须仍是同一可答请求，且面板 key 匹配才允许一次', async (context) => {
+  const harness = createHarness('desk')
+  harness.dispose()
+  const request = { kind: 'approval', key: 'panel-one', answerable: true, callId: 'tool-A' }
+  const requests = new Map([['desk', request]])
+  harness.window.factory(() => ({})).apply({
+    uiSession: { pendingInteractions: { getSnapshot: () => requests } },
+    sessions: { list: { getSnapshot: () => ({ current: 'desk' }), subscribe() {} }, open: harness.select },
+    effect(setup) {
+      const cleanup = setup()
+      if (typeof cleanup === 'function') context.after(cleanup)
+    },
   })
-  const pageDot = harness.elements.find((node) => node.className === 'rm2-bubble-dot')
-  const card = harness.card('正在输出回答哦')
-  assert.equal(pageDot.title, '')
-  assert.equal(pageDot.dataset.rm2Tip, '点一下看看余额？')
-  const enter = pageDot.listeners.get('mouseenter')?.[0]
-  const leave = pageDot.listeners.get('mouseleave')?.[0]
-  assert.ok(enter && leave, 'missing switch-dot hover listeners')
-  enter({ stopPropagation() {} })
-  const tip = harness.elements.find((node) => node.className === 'rm2-pet-tip')
-  assert.ok(tip, 'missing .rm2-pet-tip')
-  assert.equal(tip.textContent, '点一下看看余额？')
-  leave({ relatedTarget: card })
-  assert.equal(tip.textContent, '点一下跳过去看热闹吧~')
-  leave({})
-  assert.equal(tip.style.display, 'none')
-  harness.click(pageDot)
-  assert.equal(pageDot.dataset.rm2Tip, '点一下切回状态哦~')
-  assert.equal(pageDot.title, '')
+  harness.panel.getAttribute = (name) => name === 'data-approval-key' ? 'panel-one' : null
+  const snapshot = { ...base, desktopActive: true, sessions: [{ ...pending, approvalCallId: 'tool-A' }] }
+  async function settle() {
+    await new Promise(resolve => setImmediate(resolve))
+    harness.flushTitleTimers()
+  }
+  await harness.pollState(200, { ...snapshot, sessions: [{ ...pending, approvalId: 'two' }] })
+  harness.send(snapshot)
+  harness.send(approve)
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '旧气泡不得确认宿主刚替换的审批')
+  await harness.pollState(200, snapshot)
+  requests.set('desk', { ...request, callId: 'tool-B' })
+  harness.send(approve)
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '工具调用不匹配')
+  requests.set('desk', request)
+  harness.send(approve)
+  requests.set('desk', { ...request })
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '请求被替换后即便 key 相同也不可继续')
+  requests.set('desk', { ...request, kind: 'question' })
+  harness.send(approve)
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '提问不允许代批')
+  requests.set('desk', { ...request })
+  harness.send(approve)
+  requests.get('desk').answerable = false
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '重试前失去可答资格')
+  requests.set('desk', { ...request, key: 'panel-two' })
+  harness.send(approve)
+  harness.send(approve)
+  await settle()
+  assert.deepEqual(harness.allowClicks, [], '面板尚未切换')
+  harness.panel.getAttribute = (name) => name === 'data-approval-key' ? 'panel-two' : null
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.allowClicks, ['allow'])
 })

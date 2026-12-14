@@ -19,8 +19,7 @@
  * Windows crashes with exit -1, while env is stable.
  */
 
-import { execFileSync } from 'node:child_process'
-import { spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -151,6 +150,26 @@ export function resolveBackend(options) {
   return backendCandidates(options)[0] ?? null
 }
 
+export function windowsStartupFallback(backend, code, { platform = process.platform, arch = process.arch, env = process.env } = {}) {
+  if (platform !== 'win32' || (code >>> 0) !== 0x80000003) return null
+  const root = runtimeCacheDir({ platform, arch, env: { ...env, DSH_PET_ELECTRON_CACHE: undefined } })
+  const command = electronBinaryIn(root, platform, arch)
+  if (resolve(backend.command).toLowerCase() === command.toLowerCase()) return null
+  return { ...backend, command }
+}
+
+export function openBrowser(url) {
+  const [command, ...args] = process.platform === 'win32'
+    ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url]
+    : [process.platform === 'darwin' ? 'open' : 'xdg-open', url]
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { windowsHide: true, timeout: 4000 }, (error) => {
+      if (error) reject(error)
+      else resolve()
+    })
+  })
+}
+
 /**
  * Manages the spawned pet window process. `start()` is a no-op when the
  * window already runs or when no backend was found (the browser pet stays
@@ -160,7 +179,6 @@ export function resolveBackend(options) {
 export class DesktopWindow {
   constructor({
     url,
-    webUrl,
     backend = resolveBackend(),
     parentPid = process.pid,
     logger = console,
@@ -168,23 +186,16 @@ export class DesktopWindow {
     onExit,
     posX = null,
     posY = null,
-    rendererHeader = null,
+    channel = null,
   } = {}) {
     if (!url) throw new Error('DesktopWindow requires a --url')
     this.url = url
-    this.webUrl = webUrl
     this.backend = backend
     this.parentPid = parentPid
     this.logger = logger
     this.spawnImpl = spawnImpl
     this.onExit = onExit
-    // 可选的渲染进程准入头：仅私有/下游 DSH Desktop 构建会提供（公开 DSH 没有
-    // desktopBrowserAccess 服务）。存在时经 env 交给 pet-window.cjs 自注入到
-    // 同源请求；缺失时窗口按普通浏览器直连宿主，公开宿主本就放行。
-    this.rendererHeader = rendererHeader && typeof rendererHeader.name === 'string' && rendererHeader.name
-      && typeof rendererHeader.value === 'string' && rendererHeader.value
-      ? { name: rendererHeader.name, value: rendererHeader.value }
-      : null
+    this.channel = channel
     // 上次关闭时的窗口位置（config.desktopX/desktopY）：有效坐标经 env 传给
     // pet-window.cjs 建窗即定位。坐标与 bounds API 同空间（见 pet-window.cjs
     // 顶部 force-device-scale-factor 注释：非 macOS 下为物理像素，macOS 为逻辑点）。
@@ -213,16 +224,17 @@ export class DesktopWindow {
       env: {
         ...process.env,
         ELECTRON_RUN_AS_NODE: undefined,
+        DSH_WEB_URL: undefined,
+        DSH_PET_RENDERER_HEADER_NAME: undefined,
+        DSH_PET_RENDERER_HEADER_VALUE: undefined,
         DSH_PET_URL: this.url + (this.url.includes('?') ? '&' : '?') + 'v=' + this.startNonce,
-        DSH_WEB_URL: this.webUrl || new URL('/', this.url).origin,
         DSH_PET_PARENT_PID: String(this.parentPid),
         // 上次位置持久化：仅在坐标齐全时传入，子进程据此建窗即定位。
         ...(this.posX !== null && this.posY !== null
           ? { DSH_PET_POS_X: String(Math.round(this.posX)), DSH_PET_POS_Y: String(Math.round(this.posY)) }
           : {}),
-        // DSH Desktop 渲染进程准入头（可选，见构造函数注释）。
-        ...(this.rendererHeader
-          ? { DSH_PET_RENDERER_HEADER_NAME: this.rendererHeader.name, DSH_PET_RENDERER_HEADER_VALUE: this.rendererHeader.value }
+        ...(this.channel
+          ? { DSH_PET_SOCKET: this.channel.socketPath, DSH_PET_SOCKET_KEY: this.channel.key }
           : {}),
       },
     })
@@ -243,14 +255,18 @@ export class DesktopWindow {
       // 判 stale 只认「确实有另一个进程顶上」：this.child 已是 undefined 是
       // stop() 主动停掉的正常路径，那种退出仍要通知 onExit（宿主有别处依赖
       // 退出回调做收尾），不能一并吞掉。
-      const superseded = this.child !== undefined && this.child !== child
-      if (!superseded) this.child = undefined
+      const stopped = this.child === undefined
+      const superseded = !stopped && this.child !== child
+      if (!superseded) {
+        this.child = undefined
+        this.channel?.close()
+      }
       // 退出原因必须可见：桌面窗进程死得无声会让「位置/启动类」问题完全没法
       // 排查（DSH Desktop 宿主不转发子进程 stdio 到日志，只有这条能落盘）。
       const code = child.exitCode
       const signal = child.signalCode
       this.logger.info?.(`dsh-pet-remielle: pet window exited (code=${code === null ? 'signal:' + String(signal) : code}${superseded ? ', superseded by a newer window' : ''})`)
-      if (!superseded) this.onExit?.(this)
+      if (!superseded) this.onExit?.(this, stopped ? null : code)
     }
     const forward = (stream, dest) => {
       if (!stream || typeof stream.on !== 'function' || !dest || typeof dest.write !== 'function') return
@@ -278,6 +294,7 @@ export class DesktopWindow {
   stop(reason = 'stopped') {
     const child = this.child
     this.child = undefined
+    this.channel?.close()
     if (!child || child.exitCode !== null) return Promise.resolve()
     return new Promise((resolve) => {
       // 兜底定时：万一 kill 失败且 exit 事件不来，也不能把更新流程卡死

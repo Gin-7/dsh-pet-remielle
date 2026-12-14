@@ -20,12 +20,14 @@
  */
 
 const { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 /** 稳定目录名（与插件同名，便于用户在 %APPDATA% 里辨认）。 */
 const DIR_NAME = 'dsh-pet-remielle'
 /** 占用标记文件名。 */
 const LOCK_FILE = 'pet-window.lock'
+const BOOT_TIME_TOLERANCE_MS = 60_000
 /** 退避目录名的前缀：稳定目录名 + '-'。 */
 const FALLBACK_PREFIX = `${DIR_NAME}-`
 /** 退避目录名里只认规范的十进制正整数（与 fallbackDirOf 的生成形式一致，无前导零）。 */
@@ -78,14 +80,24 @@ function isProcessAlive(pid) {
 }
 
 /** 读占用标记里的 pid；文件缺失 / JSON 损坏 / 内容非法一律返回 null（视为空闲）。 */
-function readOccupantPid(lockPath) {
+function readOccupantPid(lockPath, minStartedAt = 0) {
   try {
     const parsed = JSON.parse(readFileSync(lockPath, 'utf8'))
+    const startedAt = parsed?.startedAt
+    if (Number.isSafeInteger(startedAt) && startedAt > 0 && startedAt < minStartedAt) return null
     const pid = Number(parsed && parsed.pid)
     return Number.isInteger(pid) && pid > 0 ? pid : null
   } catch {
     return null
   }
+}
+
+function earliestLockTime() {
+  try {
+    const uptime = os.uptime()
+    if (Number.isFinite(uptime) && uptime > 0) return Date.now() - uptime * 1000 - BOOT_TIME_TOLERANCE_MS
+  } catch {}
+  return 0
 }
 
 /**
@@ -175,7 +187,8 @@ function waitForLockRelease({
 } = {}) {
   const self = Number(pid)
   const isBusy = (occupant) => occupant !== null && occupant !== self && isAlive(occupant)
-  let occupantPid = readPid(lockPath)
+  const minStartedAt = earliestLockTime()
+  let occupantPid = readPid(lockPath, minStartedAt)
   if (!isBusy(occupantPid)) return occupantPid
 
   const total = Number(timeoutMs)
@@ -186,7 +199,7 @@ function waitForLockRelease({
     : 0
   for (let i = 0; i < attempts; i++) {
     sleep(step)
-    occupantPid = readPid(lockPath)
+    occupantPid = readPid(lockPath, minStartedAt)
     if (!isBusy(occupantPid)) return occupantPid
   }
   return occupantPid

@@ -23,8 +23,8 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=24.9",
-    "dsh": ">0.2.0 <0.3.0-0"
+    "node": ">=24.22.3",
+    "dsh": ">0.2.0 <0.4.0-0"
   },
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
@@ -32,16 +32,23 @@
     "prepublishOnly": "node scripts/build-client.mjs",
     "version": "node scripts/build-client.mjs && git add lib/client.js",
     "pretest": "node scripts/build-client.mjs",
-    "test": "node --test --test-timeout=10000 \"test/*.test.js\"",
+    "test": "node --test --experimental-test-isolation=none --test-timeout=10000 test/dsh-030.test.js test/pet-reducer.test.js test/client-completion.test.js test/host-transport.test.js test/platform/desktop-channel.integration.test.js",
+    "pretest:all": "node scripts/build-client.mjs",
+    "test:all": "node --test --experimental-test-isolation=none --test-timeout=10000 \"test/**/*.test.js\"",
+    "pretest:unit": "node scripts/build-client.mjs",
+    "test:unit": "node --test --experimental-test-isolation=none --test-timeout=10000 \"test/*.test.js\"",
     "pretest:platform": "node scripts/build-client.mjs",
-    "test:platform": "node --test --test-timeout=10000 test/platform/electron-fetch.test.js test/platform/pet-window-paths.integration.test.js test/platform/self-update.integration.test.js test/platform/desktop-window.test.js",
-    "check": "node --check lib/client.js && node --check src/index.js && node --check src/local-access.js && node --check src/pet-reducer.js && node --check src/session-order.cjs && node --check src/gif-frame.cjs && node --check src/bubble-title.cjs && node --check src/markdown.cjs && node --check src/turn-watchdog.js && node --check src/protocol.js && node --check src/status-copy.js && node --check src/pets.js && node --check src/self-update.js && node --check src/desktop-window.js && node --check src/electron-fetch.mjs && node --check src/pet-window.cjs && node --check src/pet-preload.cjs && node --check src/pet-window-paths.cjs && node --check src/pet-tip.cjs && node --check src/balance.js && node --check src/runtime-info.js && node --check src/balance-widget.js && node --check src/holidays.js && node --check scripts/build-client.mjs"
+    "test:platform": "node --test --experimental-test-isolation=none --test-timeout=10000 \"test/platform/*.test.js\"",
+    "check": "node --check lib/client.js && node --check src/index.js && node --check src/local-access.js && node --check src/pet-reducer.js && node --check src/session-order.cjs && node --check src/gif-frame.cjs && node --check src/bubble-title.cjs && node --check src/markdown.cjs && node --check src/turn-watchdog.js && node --check src/protocol.js && node --check src/status-copy.js && node --check src/pets.js && node --check src/self-update.js && node --check src/desktop-channel.cjs && node --check src/desktop-window.js && node --check src/electron-fetch.mjs && node --check src/pet-window.cjs && node --check src/pet-preload.cjs && node --check src/pet-window-paths.cjs && node --check src/pet-tip.cjs && node --check src/balance.js && node --check src/runtime-info.js && node --check src/balance-widget.js && node --check src/holidays.js && node --check scripts/build-client.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1"
+    "@deepseek-ai/cordis": "^4.0.1 || 4.2.0-alpha.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true }
   },
   "dsh": {
     "bundle": {

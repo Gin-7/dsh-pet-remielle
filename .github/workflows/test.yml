@@ -30,7 +30,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: 安装依赖
         run: npm install --omit=peer --no-package-lock --no-audit --no-fund
@@ -40,7 +40,7 @@ jobs:
 
       # 完整行为套件只跑一次；Windows/macOS 只跑平台相关测试，避免重复消耗稀缺 runner。
       - name: 完整测试
-        run: npm test
+        run: npm run test:all
 
       - name: 构建产物与源码同步
         run: git diff --exit-code lib/client.js
@@ -62,7 +62,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: 安装依赖
         run: npm install --omit=peer --no-package-lock --no-audit --no-fund
