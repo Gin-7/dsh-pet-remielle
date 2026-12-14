@@ -20,10 +20,13 @@
  */
 
 import { execFile, execFileSync, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runtimeTarget, electronBinaryIn, isUsableElectronRoot, runtimeCacheDir } from './electron-fetch.mjs'
+import { appDataRoot } from './runtime-info.js'
+import windowPaths from './pet-window-paths.cjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -181,6 +184,7 @@ export class DesktopWindow {
     url,
     backend = resolveBackend(),
     parentPid = process.pid,
+    appDataDir = appDataRoot(),
     logger = console,
     spawnImpl = spawn,
     onExit,
@@ -192,6 +196,7 @@ export class DesktopWindow {
     this.url = url
     this.backend = backend
     this.parentPid = parentPid
+    this.lockPath = windowPaths.lockPathOf(appDataDir)
     this.logger = logger
     this.spawnImpl = spawnImpl
     this.onExit = onExit
@@ -215,11 +220,12 @@ export class DesktopWindow {
       this.logger.info?.('dsh-pet-remielle: no Electron backend found, browser pet remains')
       return undefined
     }
+    const ownerId = randomUUID()
     const child = this.spawnImpl(this.backend.command, this.backend.args, {
       cwd: dirname(this.backend.command),
       // pipe 而非 inherit：Electron/Chromium 启动时常往宿主控制台写一个空行。
       // 有内容的诊断日志仍转发；纯空白块丢掉。
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       windowsHide: false,
       env: {
         ...process.env,
@@ -229,6 +235,7 @@ export class DesktopWindow {
         DSH_PET_RENDERER_HEADER_VALUE: undefined,
         DSH_PET_URL: this.url + (this.url.includes('?') ? '&' : '?') + 'v=' + this.startNonce,
         DSH_PET_PARENT_PID: String(this.parentPid),
+        DSH_PET_LOCK_ID: ownerId,
         // 上次位置持久化：仅在坐标齐全时传入，子进程据此建窗即定位。
         ...(this.posX !== null && this.posY !== null
           ? { DSH_PET_POS_X: String(Math.round(this.posX)), DSH_PET_POS_Y: String(Math.round(this.posY)) }
@@ -278,11 +285,12 @@ export class DesktopWindow {
     }
     forward(child.stdout, process.stdout)
     forward(child.stderr, process.stderr)
-    child.once('error', (error) => {
-      this.logger.error?.(`dsh-pet-remielle: pet window failed to start: ${error.message}`)
-      notifyExit()
+    child.on('error', (error) => {
+      this.logger.error?.(`dsh-pet-remielle: pet window process error: ${error.message}`)
+      if (!child.pid) notifyExit()
     })
     child.once('exit', () => {
+      if (child.pid) windowPaths.releaseLock(this.lockPath, child.pid, ownerId)
       notifyExit()
     })
     return child
@@ -298,16 +306,34 @@ export class DesktopWindow {
     if (!child || child.exitCode !== null) return Promise.resolve()
     return new Promise((resolve) => {
       // 兜底定时：万一 kill 失败且 exit 事件不来，也不能把更新流程卡死
-      const fallback = setTimeout(resolve, 5000)
+      const fallback = setTimeout(() => {
+        this.child ??= child
+        this.logger.warn?.(`dsh-pet-remielle: pet window did not exit (${reason})`)
+        resolve(false)
+      }, 5000)
       if (typeof fallback.unref === 'function') fallback.unref()
+      let forceTimer
       child.once('exit', () => {
+        clearTimeout(forceTimer)
         clearTimeout(fallback)
         resolve()
       })
+      const forceStop = () => {
+        if (child.exitCode !== null || child.signalCode || child.killed) return
+        try {
+          child.kill()
+        } catch (error) {
+          this.logger.warn?.(`dsh-pet-remielle: pet window kill failed (${reason}): ${String(error)}`)
+        }
+      }
+      if (!child.connected) return forceStop()
+      forceTimer = setTimeout(forceStop, 750)
+      forceTimer.unref?.()
       try {
-        child.kill()
-      } catch (error) {
-        this.logger.warn?.(`dsh-pet-remielle: pet window kill failed (${reason}): ${String(error)}`)
+        child.disconnect()
+      } catch {
+        clearTimeout(forceTimer)
+        forceStop()
       }
     })
   }

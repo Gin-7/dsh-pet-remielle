@@ -545,8 +545,7 @@ export function setSelfUpdateHooks(next = {}) {
 }
 
 async function quiesceDesktopWindow() {
-  if (typeof hooks.stopDesktopWindow !== 'function') return
-  try { await hooks.stopDesktopWindow() } catch { /* 停不掉也继续尝试更新 */ }
+  if (await hooks.stopDesktopWindow?.() === false) throw new Error('桌宠窗口未退出，请关闭窗口后重试更新')
 }
 
 export async function updateHandler(req, res) {

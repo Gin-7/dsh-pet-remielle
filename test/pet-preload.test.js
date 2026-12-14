@@ -67,11 +67,12 @@ function launchPetWindow() {
     async loadURL() {}
   }
   const ipcMain = Object.assign(new EventEmitter(), { handle() {} })
-  const app = {
-    getPath: () => 'profiles', setPath() {}, on() {},
+  const app = Object.assign(new EventEmitter(), {
+    getPath: () => 'profiles', setPath() {}, quit() { this.emit('will-quit') },
     commandLine: { appendSwitch: name => assert.notEqual(name, 'no-sandbox') },
     whenReady: () => ({ then: run => run() }),
-  }
+  })
+  const locks = []
   const modules = {
     electron: {
       app, BrowserWindow, ipcMain, protocol: { registerSchemesAsPrivileged() {}, handle() {} },
@@ -80,20 +81,26 @@ function launchPetWindow() {
     'node:path': path, 'node:fs': {}, 'node:child_process': { execFileSync: () => '' },
     './desktop-channel.cjs': { DESKTOP_ORIGIN: 'remielle-pet://app' },
     './pet-window-paths.cjs': {
-      lockPathOf() {}, waitForLockRelease() {}, staleFallbackDirs: () => [],
-      resolveUserDataDir: () => ({ dir: 'profiles/pet' }),
+      staleFallbackDirs: () => [],
+      acquireUserDataDir({ pid, ownerId }) {
+        locks.push(['write', 'pet.lock', pid, ownerId])
+        return { dir: 'profiles/pet', ownsLock: true, lockPath: 'pet.lock' }
+      },
+      releaseLock: (...args) => locks.push(['release', ...args]),
     },
   }
-  const env = { DSH_PET_URL: 'remielle-pet://app/pet-view', DSH_PET_SOCKET: 'pipe', DSH_PET_SOCKET_KEY: 'test' }
+  const env = { DSH_PET_URL: 'remielle-pet://app/pet-view', DSH_PET_SOCKET: 'pipe', DSH_PET_SOCKET_KEY: 'test', DSH_PET_LOCK_ID: 'launch' }
+  const child = Object.assign(new EventEmitter(), { env, platform: 'win32', pid: 123, connected: true })
   runInNewContext(readFileSync(new URL('../src/pet-window.cjs', import.meta.url), 'utf8'), {
-    __dirname: 'src', process: { env, platform: 'win32' }, require: name => modules[name],
+    __dirname: 'src', process: child, require: name => modules[name],
   }, { filename: 'pet-window.cjs' })
-  return { env, ipcMain, windows }
+  return { env, ipcMain, windows, child, locks }
 }
 
 test('主窗和画作窗都启用沙箱，主窗禁止页面导航和弹出新窗口', () => {
-  const { env, ipcMain, windows } = launchPetWindow()
+  const { env, ipcMain, windows, child, locks } = launchPetWindow()
   assert.equal(env.DSH_PET_SOCKET_KEY, undefined)
+  assert.equal(env.DSH_PET_LOCK_ID, undefined)
   const bridge = loadPreload({ send: (channel, ...args) => ipcMain.emit(channel, {}, ...args) })
   bridge.artworkOpen()
   const [main, artwork] = windows
@@ -106,4 +113,7 @@ test('主窗和画作窗都启用沙箱，主窗禁止页面导航和弹出新�
   main.webContents.emit('will-navigate', navigation)
   assert.equal(navigation.defaultPrevented, true)
   assert.equal(main.openWindow().action, 'deny')
+  assert.deepEqual(locks, [['write', 'pet.lock', 123, 'launch']])
+  child.emit('disconnect')
+  assert.deepEqual(locks[1], ['release', 'pet.lock', 123, 'launch'])
 })

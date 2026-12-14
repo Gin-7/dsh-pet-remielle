@@ -69,10 +69,15 @@ test('a failed link update diagnoses the install and releases the lock for a ret
   const commands = []
   installHooks(context, {
     resolveInstall: () => ({ mode: 'link', repoDir, version: '0.4.4' }),
-    stopDesktopWindow() { throw new Error('already closed') },
+    stopDesktopWindow() { return false },
     run(...args) { commands.push(args); return { ok: false, output: 'EPERM' } },
     onUpdateSuccess() { succeeded = true },
   })
+  const blocked = await update()
+  assert.equal(blocked.status, 500)
+  assert.match(blocked.body.output, /桌宠窗口未退出/)
+  assert.deepEqual(commands, [])
+  setSelfUpdateHooks({ stopDesktopWindow: null })
   const failure = await update()
   assert.equal(failure.status, 500)
   assert.match(failure.body.output, /EPERM[\s\S]*自检[\s\S]*package\.json/)
