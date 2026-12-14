@@ -28,7 +28,7 @@ import { electronArtifact, ensureElectronRuntime, isUsableElectronRoot, missingR
 import { clearRuntime, runtimeInfo, userDataDirOf } from './runtime-info.js'
 import {
   CHECK_ENDPOINT, UPDATE_ENDPOINT, PROGRESS_ENDPOINT, INFO_ENDPOINT,
-  checkHandler, updateHandler, progressHandler, infoHandler, setSelfUpdateHooks, killActiveUpdate,
+  checkHandler, updateHandler, progressHandler, infoHandler, setSelfUpdateHooks, killActiveUpdate, getUpdateProgress,
 } from './self-update.js'
 import {
   DEFAULT_PET_ID,
@@ -1586,6 +1586,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     ctx.inject(['webServer'], (httpCtx) => {
       // ---- desktop pet window (transparent always-on-top Electron) ----
       let desktop = undefined
+      const closingWindows = new Map()
       let desktopDisposed = false
       const desktopRoutes = new Map()
       // 桌面窗可见性握手：进程启动 ≠ 用户看得见。desktopActive 只在窗口主进程
@@ -1618,8 +1619,15 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       const stopDesktop = (reason) => {
         clearDesktopReadyTimer()
         desktopReadyReported = false
-        desktop?.stop(reason)
-        desktop = undefined
+        if (desktop) {
+          const window = desktop
+          const stopping = window.stop(reason)
+          closingWindows.set(window, stopping)
+          stopping.then(result => {
+            if (result !== false) closingWindows.delete(window)
+          })
+          desktop = undefined
+        }
         if (desktopActive) {
           desktopActive = false
           hub.broadcast()
@@ -1645,6 +1653,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       let fallbackBackend = null
       const desktopCacheDir = () => fallbackBackend ? dirname(fallbackBackend.command) : runtimeCacheDir()
       const onDesktopExit = (owner, code, allowFetch) => {
+        closingWindows.delete(owner)
         // stop() 先清空旧实例的 child，但旧 Electron 的 exit 事件可能迟到；
         // 只有仍然挂在宿主 desktop 引用上的实例才能清理当前窗口。
         if (desktop !== owner) return
@@ -1661,6 +1670,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         }
       }
       const spawnWindow = (backend, allowFetch) => {
+        if (getUpdateProgress().running) return
         let channel
         try {
           const window = new DesktopWindow({
@@ -1949,7 +1959,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             const target = body && body.target
             // 桌面窗运行时 electron.exe 在缓存目录里，窗口还占着 userData 里的
             // Chromium profile——两个目录都不能删，先关桌面模式。
-            if (desktop) {
+            if (desktop || closingWindows.size) {
               jsonResponse(res, 200, { ok: false, error: '桌面悬浮窗正在运行，请先关闭桌面模式再清理运行时或窗口数据' })
               return
             }
@@ -2131,9 +2141,9 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       setSelfUpdateHooks({
         manager: hostService(httpCtx, 'pluginManager'),
         stopDesktopWindow: async (reason = 'self-update') => {
-          const w = desktop
-          await w?.stop(reason)
-          if (w && desktopActive) { desktopActive = false; hub.broadcast() }
+          stopDesktop(reason)
+          const results = await Promise.all(closingWindows.values())
+          return !results.includes(false)
         },
         // 更新成功后收尾：Electron 运行时现在缓存在插件包外，不会再随包被
         // pnpm 清掉，因此不再强制关闭桌面模式、也不误报「运行时被移除」。

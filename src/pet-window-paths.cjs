@@ -19,7 +19,8 @@
  * 本文件只做纯逻辑、不 require electron，便于直接单测。
  */
 
-const { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
@@ -28,6 +29,7 @@ const DIR_NAME = 'dsh-pet-remielle'
 /** 占用标记文件名。 */
 const LOCK_FILE = 'pet-window.lock'
 const BOOT_TIME_TOLERANCE_MS = 60_000
+const PROCESS_START_TOLERANCE_MS = 1000
 /** 退避目录名的前缀：稳定目录名 + '-'。 */
 const FALLBACK_PREFIX = `${DIR_NAME}-`
 /** 退避目录名里只认规范的十进制正整数（与 fallbackDirOf 的生成形式一致，无前导零）。 */
@@ -79,14 +81,37 @@ function isProcessAlive(pid) {
   }
 }
 
-/** 读占用标记里的 pid；文件缺失 / JSON 损坏 / 内容非法一律返回 null（视为空闲）。 */
-function readOccupantPid(lockPath, minStartedAt = 0) {
+function readLock(lockPath) {
   try {
     const parsed = JSON.parse(readFileSync(lockPath, 'utf8'))
-    const startedAt = parsed?.startedAt
-    if (Number.isSafeInteger(startedAt) && startedAt > 0 && startedAt < minStartedAt) return null
-    const pid = Number(parsed && parsed.pid)
-    return Number.isInteger(pid) && pid > 0 ? pid : null
+    const pid = Number(parsed?.pid)
+    if (!Number.isSafeInteger(pid) || pid <= 0) return null
+    const startedAt = Number.isSafeInteger(parsed.startedAt) && parsed.startedAt > 0 ? parsed.startedAt : null
+    return { pid, startedAt, ownerId: parsed.ownerId }
+  } catch {
+    return null
+  }
+}
+
+function readOccupantPid(lockPath, minStartedAt = 0) {
+  const lock = readLock(lockPath)
+  if (!lock || (lock.startedAt && lock.startedAt < minStartedAt)) return null
+  return lock.pid
+}
+
+function windowsProcessStartedAt(pid) {
+  if (process.platform !== 'win32' || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) return null
+  const root = process.env.SystemRoot
+  if (!root || !path.isAbsolute(root)) return null
+  try {
+    const executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const command = `$started = (Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime
+      if (!$started) { $started = (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CreationDate }
+      if ($started) { ([DateTimeOffset]$started).ToUnixTimeMilliseconds() }`
+    const value = Number(execFileSync(executable, ['-NoProfile', '-NonInteractive', '-Command', command], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 1200,
+    }))
+    return Number.isSafeInteger(value) && value > 0 ? value : null
   } catch {
     return null
   }
@@ -183,6 +208,7 @@ function waitForLockRelease({
   intervalMs = 50,
   isAlive = isProcessAlive,
   readPid = readOccupantPid,
+  processStartedAt = windowsProcessStartedAt,
   sleep = sleepSync,
 } = {}) {
   const self = Number(pid)
@@ -191,12 +217,22 @@ function waitForLockRelease({
   let occupantPid = readPid(lockPath, minStartedAt)
   if (!isBusy(occupantPid)) return occupantPid
 
-  const total = Number(timeoutMs)
+  const lookupStart = performance.now()
+  const startedAt = processStartedAt(occupantPid)
+  if (Number.isSafeInteger(startedAt) && startedAt > 0) {
+    const lock = readLock(lockPath)
+    if (!lock) return null
+    if (lock.pid === occupantPid && lock.startedAt && startedAt > lock.startedAt + PROCESS_START_TOLERANCE_MS) return null
+    occupantPid = lock.pid
+    if (!isBusy(occupantPid)) return occupantPid
+  }
+  const total = Number(timeoutMs) - (performance.now() - lookupStart)
   const step = Number(intervalMs)
   // 次数上限保证总等待不超过约 timeoutMs；参数异常时立即返回，不空转。
   const attempts = Number.isFinite(total) && Number.isFinite(step) && total > 0 && step > 0
     ? Math.max(1, Math.ceil(total / step))
     : 0
+  if (!attempts) return readPid(lockPath, minStartedAt)
   for (let i = 0; i < attempts; i++) {
     sleep(step)
     occupantPid = readPid(lockPath, minStartedAt)
@@ -205,11 +241,72 @@ function waitForLockRelease({
   return occupantPid
 }
 
-/** 写占用标记（父目录不存在则建）。失败不抛——退化成「不互斥」而不是起不来。 */
-function writeLock(lockPath, pid) {
+function removeGuard(dir, ticket) {
+  try {
+    if (ticket) unlinkSync(path.join(dir, ticket))
+    rmdirSync(dir)
+  } catch {}
+}
+
+function abandonedGuard(ticket, checkStart) {
+  const match = /^(\d+)-(\d+)-[a-zA-Z0-9]{6}$/.exec(ticket)
+  if (!match) return false
+  const pid = Number(match[1])
+  const writtenAt = Number(match[2])
+  if (writtenAt < earliestLockTime() || !isProcessAlive(pid)) return true
+  return checkStart && Date.now() - writtenAt > PROCESS_START_TOLERANCE_MS
+    && windowsProcessStartedAt(pid) > writtenAt + PROCESS_START_TOLERANCE_MS
+}
+
+function changeLock(lockPath, change) {
+  const guard = `${lockPath}.guard`
+  let staging
+  let ticket
   try {
     mkdirSync(path.dirname(lockPath), { recursive: true })
-    writeFileSync(lockPath, JSON.stringify({ pid: Number(pid), startedAt: Date.now() }), 'utf8')
+    staging = mkdtempSync(`${guard}-`)
+    ticket = `${process.pid}-${Date.now()}-${staging.slice(-6)}`
+    writeFileSync(path.join(staging, ticket), '')
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        renameSync(staging, guard)
+      } catch {
+        let entries
+        try { entries = readdirSync(guard) } catch { continue }
+        if (!entries.length) removeGuard(guard)
+        else if (entries.length === 1 && abandonedGuard(entries[0], attempt === 0)) removeGuard(guard, entries[0])
+        else sleepSync(5)
+        continue
+      }
+      staging = guard
+      return change(readLock(lockPath))
+    }
+  } catch {
+    return false
+  } finally {
+    if (staging) removeGuard(staging, ticket)
+  }
+  return false
+}
+
+function acquireUserDataDir({ appDataDir, pid = process.pid, ownerId, ...options }) {
+  const lockPath = lockPathOf(appDataDir)
+  const before = readLock(lockPath)
+  const occupantPid = waitForLockRelease({ ...options, lockPath, pid })
+  const choice = resolveUserDataDir({ ...options, appDataDir, pid, occupantPid })
+  if (choice.fallback) return choice
+  const acquired = changeLock(lockPath, current => {
+    if (current && (current.pid !== before?.pid || current.startedAt !== before?.startedAt || current.ownerId !== before?.ownerId)) return false
+    return writeLock(lockPath, pid, ownerId)
+  })
+  if (acquired) return choice
+  return { ...choice, dir: fallbackDirOf(appDataDir, pid), fallback: true, ownsLock: false, occupantPid: readOccupantPid(lockPath) }
+}
+
+function writeLock(lockPath, pid, ownerId) {
+  try {
+    mkdirSync(path.dirname(lockPath), { recursive: true })
+    writeFileSync(lockPath, JSON.stringify({ pid: Number(pid), startedAt: Date.now(), ownerId }), 'utf8')
     return true
   } catch {
     return false
@@ -220,14 +317,14 @@ function writeLock(lockPath, pid) {
  * 释放占用标记。只在标记仍属于自己时才删——否则会把接手者的标记误删，让下一次
  * 启动失去互斥保护。
  */
-function releaseLock(lockPath, pid) {
-  try {
-    if (readOccupantPid(lockPath) !== Number(pid)) return false
-    rmSync(lockPath, { force: true })
+function releaseLock(lockPath, pid, ownerId) {
+  const owned = lock => lock && lock.pid === Number(pid) && lock.ownerId === ownerId
+  if (!owned(readLock(lockPath))) return false
+  return changeLock(lockPath, lock => {
+    if (!owned(lock)) return false
+    unlinkSync(lockPath)
     return true
-  } catch {
-    return false
-  }
+  })
 }
 
 /**
@@ -261,6 +358,7 @@ function resolveUserDataDir({ appDataDir, pid, occupantPid = null, isAlive = isP
 module.exports = {
   DIR_NAME,
   LOCK_FILE,
+  acquireUserDataDir,
   baseDirOf,
   fallbackDirOf,
   fallbackDirPidOf,

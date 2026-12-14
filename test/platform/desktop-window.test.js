@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import channelApi from '../../src/desktop-channel.cjs'
+import paths from '../../src/pet-window-paths.cjs'
 import { backendCandidates, DesktopWindow, resolveBackend, windowsStartupFallback } from '../../src/desktop-window.js'
 import { ELECTRON_VERSION, requiredRuntimeFiles, runtimeCacheDir } from '../../src/electron-fetch.mjs'
 import { PET_VIEW_ENDPOINT } from '../../src/index.js'
@@ -56,28 +57,56 @@ function desktop(options) {
   return new DesktopWindow({
     url: DESKTOP_ORIGIN + PET_VIEW_ENDPOINT, logger: {},
     backend: { kind: 'electron', command: join(tmpdir(), 'custom', 'electron.exe'), args: [entry] },
-    spawnImpl: (command, args, { env }) => Object.assign(new EventEmitter(), {
-      command, args, env, exitCode: null, stderr: new EventEmitter(),
+    spawnImpl: (command, args, { env, stdio }) => Object.assign(new EventEmitter(), {
+      command, args, env, connected: stdio.includes('ipc'), exitCode: null, stderr: new EventEmitter(),
     }),
     ...options,
   })
 }
 
-test('停止遇到进程已退出仍等待 exit，迟到的事件不能关闭重启后的窗口', async context => {
+test('优先通知窗口退出，超时终止，收到 exit 后只释放本次启动的锁', async context => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'pet-stop-'))
+  context.after(() => rmSync(appDataDir, { recursive: true, force: true }))
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const lockPath = paths.lockPathOf(appDataDir)
   const close = context.mock.fn()
   const onExit = context.mock.fn()
   const channel = { socketPath: 'pipe', key: 'a'.repeat(64), close }
-  const window = desktop({ onExit, posX: 120.4, posY: -380.6 })
+  const window = desktop({ onExit, posX: 120.4, posY: -380.6, appDataDir })
+  const graceful = window.start()
+  graceful.pid = 101
+  graceful.disconnect = context.mock.fn()
+  graceful.kill = context.mock.fn()
+  assert.ok(graceful.env.DSH_PET_LOCK_ID)
+  paths.writeLock(lockPath, graceful.pid, graceful.env.DSH_PET_LOCK_ID)
+  const closing = window.stop()
+  assert.equal(graceful.disconnect.mock.callCount(), 1)
+  assert.equal(graceful.kill.mock.callCount(), 0)
+  assert.equal(paths.readOccupantPid(lockPath), 101)
+  graceful.emit('exit')
+  await closing
+  context.mock.timers.tick(1000)
+  assert.equal(graceful.kill.mock.callCount(), 0)
+  assert.equal(paths.readOccupantPid(lockPath), null)
+  onExit.mock.resetCalls()
   const previous = window.start()
+  previous.pid = 102
+  previous.disconnect = context.mock.fn()
+  paths.writeLock(lockPath, previous.pid, previous.env.DSH_PET_LOCK_ID)
   previous.kill = context.mock.fn(() => { throw new Error('ESRCH') })
   let stopped = false
   const stopping = window.stop().then(() => { stopped = true })
+  context.mock.timers.tick(1000)
   await Promise.resolve()
   assert.equal(previous.kill.mock.callCount(), 1)
+  assert.equal(paths.readOccupantPid(lockPath), previous.pid)
   assert.equal(stopped, false)
   assert.equal(window.running, false)
   window.channel = channel
   const current = window.start()
+  current.pid = previous.pid
+  assert.notEqual(current.env.DSH_PET_LOCK_ID, previous.env.DSH_PET_LOCK_ID)
+  paths.writeLock(lockPath, current.pid, current.env.DSH_PET_LOCK_ID)
   assert.equal(current.env.DSH_PET_SOCKET, channel.socketPath)
   assert.equal(current.env.DSH_PET_SOCKET_KEY, channel.key)
   for (const name of ['DSH_WEB_URL', 'DSH_PET_RENDERER_HEADER_NAME', 'DSH_PET_RENDERER_HEADER_VALUE']) {
@@ -86,14 +115,27 @@ test('停止遇到进程已退出仍等待 exit，迟到的事件不能关闭重
   assert.deepEqual([current.env.DSH_PET_POS_X, current.env.DSH_PET_POS_Y], ['120', '-381'])
   previous.emit('exit')
   await stopping
+  assert.equal(paths.readOccupantPid(lockPath), current.pid)
   assert.equal(window.start(), current)
   assert.equal(close.mock.callCount(), 0)
   assert.equal(onExit.mock.callCount(), 0)
-  current.emit('error', new Error('ENOENT'))
-  assert.equal(window.running, false)
+  current.connected = false
+  current.kill = () => current.emit('error', new Error('EPERM'))
+  const timeout = window.stop('self-update')
+  context.mock.timers.tick(5000)
+  assert.equal(await timeout, false)
+  assert.equal(paths.readOccupantPid(lockPath), current.pid)
+  assert.equal(window.running, true)
+  assert.equal(onExit.mock.callCount(), 0)
   current.emit('exit', 1)
-  assert.equal(close.mock.callCount(), 1)
+  assert.equal(paths.readOccupantPid(lockPath), null)
+  assert.equal(window.running, false)
+  assert.equal(close.mock.callCount(), 2)
   assert.equal(onExit.mock.callCount(), 1)
+  const failed = window.start()
+  failed.emit('error', new Error('ENOENT'))
+  assert.equal(window.running, false)
+  assert.equal(onExit.mock.callCount(), 2)
 })
 
 test('P1 Windows 非默认目录启动遇到 0x80000003 时只回退一次到系统默认缓存', context => {

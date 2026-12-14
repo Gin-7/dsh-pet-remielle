@@ -139,8 +139,8 @@ function startWindow(context) {
   const modules = {
     electron, 'node:path': path, 'node:fs': {}, 'node:child_process': {},
     './pet-window-paths.cjs': {
-      lockPathOf() {}, waitForLockRelease() {}, staleFallbackDirs: () => [],
-      resolveUserDataDir: () => ({ dir: 'profile' }),
+      staleFallbackDirs: () => [],
+      acquireUserDataDir: () => ({ dir: 'profile' }),
     },
     './desktop-channel.cjs': {
       ...channel,
