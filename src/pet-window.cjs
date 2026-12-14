@@ -342,7 +342,10 @@ app.whenReady().then(() => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         return response.body?.cancel()
       })
-      .catch(() => { if (readyAttempts < 3) setTimeout(reportDesktopReady, 800) })
+      .catch(error => {
+        if (readyAttempts < 3) setTimeout(reportDesktopReady, 800)
+        else console.error(`dsh-pet-window: 就绪通知失败 (${error.code || error.name})`)
+      })
   }
   let lastSavedPos = null
   function patchHostConfig(body, label) {
@@ -640,6 +643,11 @@ app.whenReady().then(() => {
     win.webContents.insertCSS(`:root{--rm2-ui-zoom:${uiZoom};}`).catch(() => {})
   })
   win.webContents.on('did-fail-load', (_e, code, desc, furl) => console.log('[pet] FAIL:', code, desc, furl))
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (win.isDestroyed()) return
+    console.error(`dsh-pet-window: 渲染进程退出 (${details.reason}, code=${details.exitCode})`)
+    app.quit()
+  })
   win.webContents.on('console-message', (_e, level, msg) => console.log('[pet-console]', level, String(msg).slice(0, 160)))
   let shown = false
   ipcMain.on('pet-view-ready', (event) => {
@@ -659,11 +667,19 @@ app.whenReady().then(() => {
       } catch { /* 窗口销毁竞态，忽略 */ }
     }, 250)
   })
+  let quitting = false
+  app.on('before-quit', () => { quitting = true })
+  win.on('close', () => {
+    if (!quitting && process.connected) process.send({ type: 'pet-window-closed' }, () => {})
+  })
   win.on('closed', () => {
     stopHitTimer()
     app.quit()
   })
-  void win.loadURL(url).catch(() => app.quit())
+  void win.loadURL(url).catch(error => {
+    console.error(`dsh-pet-window: 页面加载失败 (${error.code || error.name})`)
+    app.quit()
+  })
 
   // Watchdog: when the DSH host process goes away, take the pet with it.
   // kill(pid, 0) 的语义：ESRCH=进程不存在；EPERM=存在但无权发信号——后者

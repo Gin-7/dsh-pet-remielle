@@ -72,6 +72,8 @@ export const PET_VIEW_ENDPOINT = '/plugins/dsh-pet-remielle/pet-view'
 export const DESKTOP_ENDPOINT = '/plugins/dsh-pet-remielle/desktop'
 /** 桌面窗从进程启动到回报「已显示」的最长等待（毫秒）；超时即放弃本次启动。 */
 export const DESKTOP_READY_TIMEOUT_MS = 6000
+const DESKTOP_RETRY_DELAYS = [1000, 3000]
+const DESKTOP_STABLE_MS = 30_000
 export const PLUGIN_KEY = 'dsh-pet-remielle'
 export const BALANCE_ENDPOINT = '/plugins/dsh-pet-remielle/balance'
 export const RUNTIME_ENDPOINT = '/plugins/dsh-pet-remielle/runtime'
@@ -759,10 +761,9 @@ export function dropSubagentCompletions(completionQueue, isSubagentSession) {
  * `petId` (the active pet) rides along so the client can resolve sticker
  * URLs; it resolves through the registry, not the raw config.
  */
-export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject }) {
+export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject }) {
   const petIdOf = typeof getPetId === 'function' ? getPetId : () => DEFAULT_PET_ID
   const bootIdOf = typeof getBootId === 'function' ? getBootId : () => undefined
-  const desktopActiveOf = typeof getDesktopActive === 'function' ? getDesktopActive : () => false
   const webClientsOf = typeof getWebClients === 'function' ? getWebClients : () => 0
   const activePetOf = typeof getActivePet === 'function' ? getActivePet : () => undefined
   const statesOf = typeof getStates === 'function' ? getStates : () => []
@@ -794,6 +795,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
   }
   return () => {
     const config = publicConfig(getConfig())
+    const desktopStatus = getDesktopStatus?.() ?? (getDesktopActive?.() ? 'ready' : 'off')
     const now = Date.now()
     const pulse = getPulse()
     const base = getLatest()
@@ -900,7 +902,8 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       // DSH 凭据中心（设置页写入）；旧配置字段只服务升级迁移与读取回落。
       paused: config.paused === true,
       hidden: config.hidden === true,
-      desktopActive: desktopActiveOf(),
+      desktopActive: desktopStatus === 'ready',
+      desktopStatus,
       // 网页端订阅者数（不含桌宠窗）：桌面端据此判断「有没有网页开着」，
       // 待机气泡不再重复打开系统浏览器。
       webClients: webClientsOf(),
@@ -1431,7 +1434,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getConfig: settingsNow,
     getPetId: () => registry.activePetId,
     getBootId: () => bootId,
-    getDesktopActive: () => desktopActive,
+    getDesktopStatus: () => desktopStatus,
     getWebClients: () => (hubRef ? hubRef.webSize : 0),
     getActivePet: () => registry.pets.find((pet) => pet.id === registry.activePetId),
     getStates: () => reducer.states(),
@@ -1451,7 +1454,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   // 无网页在线时的点击卡兜底：只保留最新一条，下一个 SSE 订阅者握手时重放
   const pendingActions = createPendingActionStore()
 
-  let desktopActive = false
+  let desktopStatus = 'off'
 
   // Observe every DSH session. Loader entries may live inside a scoped
   // composition, so use the unscoped root bus and dispose explicitly.
@@ -1589,48 +1592,57 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       const closingWindows = new Map()
       let desktopDisposed = false
       const desktopRoutes = new Map()
-      // 桌面窗可见性握手：进程启动 ≠ 用户看得见。desktopActive 只在窗口主进程
-      // POST /desktop/ready 后才置位；超时未回报则放弃本次启动、保留页面宠物，
-      // 避免「网页宠物已隐藏、透明窗又永远不显示」的双端皆无。
+      let desktopModeNow = settings.get().desktopMode === true
+      let updateBlock = null
+      let retryTimer
+      let retries = 0
+      let startedAt = 0
+      let readyAt = 0
       let desktopReadyTimer
-      let desktopReadyReported = false
-      const clearDesktopReadyTimer = () => {
-        if (desktopReadyTimer !== undefined) clearTimeout(desktopReadyTimer)
-        desktopReadyTimer = undefined
+      const setDesktopStatus = status => {
+        if (desktopStatus === status) return
+        desktopStatus = status
+        if (!desktopDisposed) hub.broadcast()
+      }
+      const clearDesktopTimers = () => {
+        clearTimeout(desktopReadyTimer)
+        clearTimeout(retryTimer)
+        desktopReadyTimer = retryTimer = undefined
       }
       const markDesktopReady = () => {
-        if (!desktop) return false
-        desktopReadyReported = true
-        clearDesktopReadyTimer()
-        if (!desktopActive) { desktopActive = true; hub.broadcast() }
-        return true
+        if (!desktop || desktopStatus !== 'starting') return
+        clearDesktopTimers()
+        readyAt = Date.now()
+        logger.info?.(`dsh-pet-remielle: 桌面窗已就绪，耗时 ${readyAt - startedAt} ms`)
+        setDesktopStatus('ready')
       }
-      const armDesktopReady = () => {
-        clearDesktopReadyTimer()
-        desktopReadyReported = false
-        desktopReadyTimer = setTimeout(() => {
-          desktopReadyTimer = undefined
-          if (desktopActive || !desktop || desktopReadyReported) return
-          logger.warn?.('dsh-pet-remielle: 桌面窗 6 秒内未确认可见，放弃本次启动（保留页面宠物）')
-          stopDesktop('not-ready')
-        }, DESKTOP_READY_TIMEOUT_MS)
-        desktopReadyTimer.unref?.()
-      }
-      const stopDesktop = (reason) => {
-        clearDesktopReadyTimer()
-        desktopReadyReported = false
+      const stopDesktop = (reason, status = 'off') => {
+        clearDesktopTimers()
         if (desktop) {
           const window = desktop
+          desktop = undefined
+          logger.info?.(`dsh-pet-remielle: 关闭桌面窗 (${reason})`)
           const stopping = window.stop(reason)
           closingWindows.set(window, stopping)
           stopping.then(result => {
             if (result !== false) closingWindows.delete(window)
           })
-          desktop = undefined
         }
-        if (desktopActive) {
-          desktopActive = false
-          hub.broadcast()
+        setDesktopStatus(status)
+      }
+      const desktopFailed = reason => {
+        if (desktopStatus === 'ready' && Date.now() - readyAt >= DESKTOP_STABLE_MS) retries = 0
+        const delay = DESKTOP_RETRY_DELAYS[retries]
+        const shouldRetry = desktopModeNow && !desktopDisposed && delay !== undefined
+        logger.warn?.(`dsh-pet-remielle: 桌面窗异常 (${reason})，${shouldRetry ? `${delay} ms 后重试` : '保留网页宠物，停止自动重试'}`)
+        stopDesktop(reason, shouldRetry ? 'retrying' : reason)
+        if (shouldRetry) {
+          retries++
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined
+            startDesktop()
+          }, delay)
+          retryTimer.unref?.()
         }
       }
       const localOrigin = () => listenerOrigin(httpCtx, httpCtx.webServer.port)
@@ -1652,30 +1664,37 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       }
       let fallbackBackend = null
       const desktopCacheDir = () => fallbackBackend ? dirname(fallbackBackend.command) : runtimeCacheDir()
-      const onDesktopExit = (owner, code, allowFetch) => {
-        closingWindows.delete(owner)
+      const onDesktopExit = (owner, code, userClosed, allowFetch) => {
+        if (closingWindows.delete(owner) && !closingWindows.size && desktopStatus === 'stop-failed') {
+          startDesktop()
+        }
         // stop() 先清空旧实例的 child，但旧 Electron 的 exit 事件可能迟到；
         // 只有仍然挂在宿主 desktop 引用上的实例才能清理当前窗口。
         if (desktop !== owner) return
-        const retry = !desktopDisposed && !desktopReadyReported && !fallbackBackend
+        const fallback = !desktopDisposed && desktopStatus === 'starting' && !fallbackBackend
           && windowsStartupFallback(owner.backend, code)
-        clearDesktopReadyTimer()
-        desktopReadyReported = false
+        clearDesktopTimers()
         desktop = undefined
-        if (desktopActive) { desktopActive = false; hub.broadcast() }
-        if (retry) {
-          fallbackBackend = retry
+        if (userClosed) {
+          logger.info?.('dsh-pet-remielle: 已手动关闭桌面窗，保留网页宠物')
+          setDesktopStatus('inactive')
+        } else if (fallback) {
+          fallbackBackend = fallback
           logger.warn?.('dsh-pet-remielle: Electron 启动时退出 (0x80000003)，改用 Windows 默认缓存')
           startDesktop(allowFetch)
+        } else {
+          desktopFailed(desktopStatus === 'ready' ? 'exited' : 'start-failed')
         }
       }
       const spawnWindow = (backend, allowFetch) => {
-        if (getUpdateProgress().running) return
+        if (getUpdateProgress().running) return setDesktopStatus('updating')
+        startedAt = Date.now()
+        setDesktopStatus('starting')
         let channel
         try {
           const window = new DesktopWindow({
             url: `${DESKTOP_ORIGIN}${PET_VIEW_ENDPOINT}`, backend,
-            logger, onExit: (owner, code) => onDesktopExit(owner, code, allowFetch),
+            logger, onExit: (owner, code, userClosed) => onDesktopExit(owner, code, userClosed, allowFetch),
             posX: settings.get().desktopX, posY: settings.get().desktopY,
           })
           channel = openDesktopChannel((req, res) => {
@@ -1687,15 +1706,21 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           desktop = window
           void channel.ready.then(() => {
             if (desktop !== window) return
+            logger.info?.(`dsh-pet-remielle: 启动桌面窗，第 ${retries + 1} 次尝试`)
             window.start()
-            armDesktopReady()
+            if (desktop !== window || desktopStatus !== 'starting') return
+            desktopReadyTimer = setTimeout(() => {
+              if (desktop === window && desktopStatus === 'starting') desktopFailed('timeout')
+            }, DESKTOP_READY_TIMEOUT_MS)
+            desktopReadyTimer.unref?.()
           }).catch((error) => {
             logger.error?.(`dsh-pet-remielle: 启动桌面窗失败：${String(error)}`)
-            if (desktop === window) stopDesktop('start-failed')
+            if (desktop === window) desktopFailed('start-failed')
           })
         } catch (error) {
           channel?.close()
           logger.error?.(`dsh-pet-remielle: 创建桌面窗失败：${String(error)}`)
+          desktopFailed('start-failed')
         }
       }
       // 升级兼容：旧版把 Electron 下载在插件包内 vendor/，而自更新会清掉包内文件。
@@ -1713,13 +1738,21 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         })
       }
       let confirmSent = false // prevent duplicate confirm dialogs
+      let downloading = false
       const startDesktop = (allowFetch = false) => {
-        if (desktop || desktopDisposed) return
-        // Boot-time call: respect the setting (desktopMode may be false).
-        // User-action calls (watch / /desktop/start): the caller already
-        // verified desktopMode flipped to true, so skip this guard —
-        // settings.get() may still reflect the OLD value at this point.
-        if (!allowFetch && settings.get().desktopMode === false) return
+        if (desktop || desktopDisposed || !desktopModeNow) return
+        if (getUpdateProgress().running) return setDesktopStatus('updating')
+        if (updateBlock) return setDesktopStatus(updateBlock)
+        if (downloading) return setDesktopStatus('downloading')
+        if (closingWindows.size) {
+          setDesktopStatus('starting')
+          void Promise.all(closingWindows.values()).then(results => {
+            if (desktopDisposed || desktop || desktopStatus !== 'starting') return
+            if (results.includes(false)) setDesktopStatus('stop-failed')
+            else startDesktop(allowFetch)
+          })
+          return
+        }
         const backend = fallbackBackend ?? resolveBackend()
         if (backend && (!fallbackBackend || isUsableElectronRoot(desktopCacheDir()))) {
           spawnWindow(backend, allowFetch)
@@ -1728,6 +1761,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         // No Electron runtime yet.  Only fetch on demand when the user
         // *actively* turns desktop mode on (settings toggle or in-page
         // "open desktop window"); boot-time call stays on the in-page pet.
+        setDesktopStatus('missing-runtime')
         if (!allowFetch) {
           logger.info?.('dsh-pet-remielle: desktop pet window unavailable (no backend), browser pet stays')
           return
@@ -1750,21 +1784,24 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       // config change (scale/opacity/locked/bubble from wheel zoom, sliders
       // or the in-page menu), and starting the desktop window on those would
       // yank the pet out of the page against the user's choice.
-      let desktopModeNow = settings.get().desktopMode === false ? false : true
       const unwatchDesktop = settings.watch((next) => {
-        const mode = next.desktopMode === false ? false : true
+        const mode = next.desktopMode === true
         if (mode === desktopModeNow) return
         desktopModeNow = mode
+        retries = 0
+        confirmSent = false
         if (mode === false) stopDesktop('settings-change')
         else startDesktop(true)
       })
       startDesktop()
 
       /** Actually perform the Electron download with SSE progress pushes. */
-      let downloading = false
       const runDownload = () => {
-        if (downloading) return
+        if (!desktopModeNow || desktopDisposed || updateBlock || getUpdateProgress().running) return false
+        if (downloading) return true
+        if (!confirmSent || desktopStatus !== 'missing-runtime') return false
         downloading = true
+        setDesktopStatus('downloading')
         hub.notify({ protocolVersion: 1, kind: 'download', phase: 'start', percent: 0 })
         ensureElectronRuntime({
           vendorDir: fallbackBackend ? desktopCacheDir() : undefined,
@@ -1779,7 +1816,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             logger.info?.(`dsh-pet-remielle: Electron ready at ${exe}, starting desktop window`)
             downloading = false
             confirmSent = false
-            if (desktop || desktopDisposed || settings.get().desktopMode === false) return
+            if (desktop || desktopDisposed || !desktopModeNow || desktopStatus !== 'downloading') return
             // Open the window directly using the known path instead of
             // relying on resolveBackend() which re-scans and may not
             // find the freshly installed runtime in time.
@@ -1791,8 +1828,10 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             hub.notify({ protocolVersion: 1, kind: 'download', phase: 'error', text: error.message })
             downloading = false
             confirmSent = false
+            if (!desktopDisposed && desktopStatus === 'downloading') setDesktopStatus('download-failed')
             logger.info?.(`dsh-pet-remielle: desktop window unavailable — ${error.message} (browser pet stays)`)
           })
+        return true
       }
 
       // ---- endpoints ----
@@ -1959,8 +1998,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             const target = body && body.target
             // 桌面窗运行时 electron.exe 在缓存目录里，窗口还占着 userData 里的
             // Chromium profile——两个目录都不能删，先关桌面模式。
-            if (desktop || closingWindows.size) {
-              jsonResponse(res, 200, { ok: false, error: '桌面悬浮窗正在运行，请先关闭桌面模式再清理运行时或窗口数据' })
+            if (desktop || closingWindows.size || retryTimer || downloading || getUpdateProgress().running) {
+              jsonResponse(res, 200, { ok: false, error: '桌面运行时正在使用中，请稍后关闭桌面模式再清理' })
               return
             }
             // userData 目录是全机共享的：另一个 DSH 实例（例如同时开着 web 与桌面版）
@@ -2097,9 +2136,20 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             } catch {
               /* keep unknown */
             }
-            if (action === 'start') startDesktop(true)
-            else if (action === 'stop') stopDesktop('in-page menu')
-            else if (action === 'confirm-download') runDownload()
+            if (action === 'start') {
+              if (!desktop && !downloading && desktopModeNow) {
+                clearDesktopTimers()
+                retries = 0
+                confirmSent = false
+                startDesktop(true)
+              }
+            } else if (action === 'stop') stopDesktop('in-page menu')
+            else if (action === 'confirm-download') {
+              if (!runDownload()) {
+                jsonResponse(res, 409, { ok: false, error: '下载请求已失效，请重新开启桌面模式' })
+                return
+              }
+            }
             // cancel-download 分支自行响应后必须 return：落到末尾会二次
             // jsonResponse → ERR_HTTP_HEADERS_SENT（实测宿主日志反复告警）。
             else if (action === 'cancel-download') { confirmSent = false; jsonResponse(res, 200, { ok: true }); return }
@@ -2107,14 +2157,14 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             else if (action === 'ready') {
               if (!isDesktopRequest(req)) { jsonResponse(res, 403, { error: 'desktop channel only' }); return }
               markDesktopReady()
-              jsonResponse(res, 200, { ok: true, desktopActive })
+              jsonResponse(res, 200, { ok: true, desktopActive: desktopStatus === 'ready' })
               return
             }
             else {
               jsonResponse(res, 400, { ok: false, error: 'expected /desktop/start, /desktop/stop, /desktop/confirm-download, /desktop/cancel-download, or /desktop/ready' })
               return
             }
-            jsonResponse(res, 200, { ok: true, desktopActive })
+            jsonResponse(res, 200, { ok: true, desktopActive: desktopStatus === 'ready' })
           },
         }),
         'dsh-pet-remielle: desktop window start/stop/confirm-download',
@@ -2141,14 +2191,17 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       setSelfUpdateHooks({
         manager: hostService(httpCtx, 'pluginManager'),
         stopDesktopWindow: async (reason = 'self-update') => {
-          stopDesktop(reason)
+          stopDesktop(reason, desktopModeNow ? 'updating' : 'off')
           const results = await Promise.all(closingWindows.values())
           return !results.includes(false)
         },
-        // 更新成功后收尾：Electron 运行时现在缓存在插件包外，不会再随包被
-        // pnpm 清掉，因此不再强制关闭桌面模式、也不误报「运行时被移除」。
-        // 桌面窗已在上一步停止；设置与缓存都保留，重启 DSH 后会重新拉起。
-        // 返回的说明文字会展示在更新卡片里。
+        onUpdateFinished: outcome => {
+          if (desktopDisposed) return
+          if (outcome !== 'unchanged') updateBlock = outcome === 'applied' ? null : outcome
+          if (!desktopModeNow || desktopStatus !== 'updating') return
+          retries = 0
+          startDesktop()
+        },
         onUpdateSuccess: () => {
           if (settings.get().desktopMode !== false) {
             return '桌面窗已随更新停止；Electron 运行时缓存在包外，未随更新删除，重启 DSH 后可继续使用桌面悬浮模式。'

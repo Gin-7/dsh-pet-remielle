@@ -670,11 +670,11 @@
       if (window.petBridge && window.petBridge.resetPosition) window.petBridge.resetPosition().catch(function () {})
       closeMenu()
     }, true))
-    menuEl.appendChild(menuRow('桌面悬浮模式', true, function () {
-      // 与网页端同名同义：勾选态表示「当前正在桌面悬浮模式」，取消即回网页模式。
-      // 先确保 desktopMode=false 写入成功，宿主 watch 会关停桌面窗并恢复页面内
-      // 宠物；窗口本身随后关闭。
-      patchConfig({ desktopMode: false }).then(function () { window.close() })
+    menuEl.appendChild(menuRow(snap?.desktopActive ? '桌面窗口已就绪' : '桌面窗口启动中', null, null))
+    menuEl.appendChild(menuRow('关闭桌面悬浮模式', null, function () {
+      patchConfig({ desktopMode: false }).then(function (response) {
+        if (response?.ok) window.close()
+      })
     }, true))
   }
   // 与网页端 openMenuAt 同一套：平时锚角色（紧凑），菜单矩形与气泡相交才改走

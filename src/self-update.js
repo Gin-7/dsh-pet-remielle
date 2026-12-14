@@ -524,6 +524,7 @@ const hooks = {
   manager: null,
   stopDesktopWindow: null,
   onUpdateSuccess: null,
+  onUpdateFinished: null,
   run,
   resolveInstall,
 }
@@ -537,6 +538,9 @@ export function setSelfUpdateHooks(next = {}) {
   }
   if ('onUpdateSuccess' in next) {
     hooks.onUpdateSuccess = typeof next.onUpdateSuccess === 'function' ? next.onUpdateSuccess : null
+  }
+  if ('onUpdateFinished' in next) {
+    hooks.onUpdateFinished = typeof next.onUpdateFinished === 'function' ? next.onUpdateFinished : null
   }
   if ('run' in next) hooks.run = typeof next.run === 'function' ? next.run : run
   if ('resolveInstall' in next) {
@@ -566,6 +570,7 @@ export async function updateHandler(req, res) {
   }
   // 首次 await 前占用更新状态，覆盖停窗、执行和收尾；拒绝的请求不能重置进度。
   beginUpdateProgress()
+  let outcome = 'unchanged'
   // 全量兜底：更新链路上任何意外异常（如包目录正处于被替换的中间态）
   // 都必须落成 500 响应——异步路由抛未处理拒绝会直接拖垮宿主进程
   try {
@@ -583,9 +588,14 @@ export async function updateHandler(req, res) {
         && (requested ? entry.version === requested : !entry.prerelease))
       if (!version) throw new Error('没有可更新的兼容版本，请在 DSH 插件页面检查')
       await quiesceDesktopWindow()
+      outcome = 'update-failed'
       const answer = await hooks.manager.updateBundle(PKG, version.version, { registry: list.registry })
       const result = answer.result
-      const ok = result.application === 'applied' || result.application === 'restart-required'
+      const success = ['applied', 'restart-required']
+      const ok = success.includes(result.application)
+      if (ok) outcome = result.application
+      else if (success.includes(answer.restore?.application)) outcome = answer.restore.application
+      else if (answer.step === 'check' && result.changed === false) outcome = 'unchanged'
       const diagnostic = result.error?.diagnostic || result.error?.message || result.error?.code
       json(res, ok ? 200 : 500, {
         ok, updateSource: 'plugin-manager', application: result.application,
@@ -607,6 +617,7 @@ export async function updateHandler(req, res) {
     // 先停掉桌面宠物窗并等待其退出：electron.exe 运行中会锁住插件目录内的文件，
     // 否则 pnpm/git 替换包内容时报 EPERM（link 模式的 git pull 同理）
     await quiesceDesktopWindow()
+    outcome = 'update-failed'
     let result
     if (info.mode === 'link' && info.repoDir) {
       result = await hooks.run('git', ['-C', info.repoDir, 'pull'], info.repoDir)
@@ -618,8 +629,7 @@ export async function updateHandler(req, res) {
       json(res, 500, { ok: false, output: 'unknown install shape' })
       return
     }
-    // 成功后置回调：宿主借此收尾（如关闭桌面模式——运行时已随更新被移除）。
-    // 返回字符串则追加到输出里展示给用户。
+    if (result.ok) outcome = 'restart-required'
     if (result.ok && typeof hooks.onUpdateSuccess === 'function') {
       try {
         const note = hooks.onUpdateSuccess()
@@ -648,5 +658,10 @@ export async function updateHandler(req, res) {
     try { json(res, 500, { ok: false, output: 'update failed: ' + String(err && err.message ? err.message : err) }) } catch { /* response already sent */ }
   } finally {
     endUpdateProgress()
+    try {
+      hooks.onUpdateFinished?.(outcome)
+    } catch (error) {
+      console.warn(`dsh-pet-remielle: 更新后恢复桌面窗失败 (${error?.code || error?.name})`)
+    }
   }
 }

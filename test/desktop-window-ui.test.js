@@ -108,7 +108,7 @@ function startWindow(context) {
   const workArea = { x: 0, y: 0, width: 1200, height: 900 }
   let bounds
   const win = {
-    webContents: { mainFrame, on() {}, setWindowOpenHandler() {}, async executeJavaScript() {} },
+    webContents: { mainFrame, on: register, setWindowOpenHandler() {}, async executeJavaScript() {} },
     on() {}, setAlwaysOnTop() {},
     async loadURL(target) { mainFrame.url = target },
     show() { win.visible = win.canShow },
@@ -120,7 +120,7 @@ function startWindow(context) {
   const electron = {
     app: {
       getPath: () => 'appData', setPath() {}, on() {}, commandLine: { appendSwitch() {} },
-      whenReady: () => ({ then: (start) => start() }),
+      whenReady: () => ({ then: (start) => start() }), quit: context.mock.fn(),
     },
     BrowserWindow: class {
       constructor(options) {
@@ -159,11 +159,11 @@ function startWindow(context) {
     contextBridge: { exposeInMainWorld(name, api) { bridges[name] = api } },
     ipcRenderer: { send: dispatch, invoke: async (...args) => dispatch(...args) },
   }) })
-  return { win, event, bridge: bridges.petBridge, cursor, requests }
+  return { win, event, bridge: bridges.petBridge, cursor, requests, dispatch, quit: electron.app.quit }
 }
 
 test('只有来源正确且窗口可见时才通过桌面通道上报一次就绪', async (context) => {
-  const { win, event, bridge, requests } = startWindow(context)
+  const { win, event, bridge, requests, dispatch, quit } = startWindow(context)
   const { webPreferences } = win.options
   assert.equal(win.options.show, false)
   assert.equal(webPreferences.contextIsolation && webPreferences.sandbox, true)
@@ -187,7 +187,8 @@ test('只有来源正确且窗口可见时才通过桌面通道上报一次就�
   const response = await invoke(routes.get(DESKTOP_ENDPOINT), 'POST', undefined, { url: channel.READY_PATH })
   assert.equal(response.status, 403)
   assert.equal(response.body.error, 'desktop channel only')
-  assert.match(source('index.js'), /if \(desktop === window\) stopDesktop\('start-failed'\)/)
+  dispatch('render-process-gone', { reason: 'crashed', exitCode: 1 })
+  assert.equal(quit.mock.callCount(), 1)
 })
 
 test('菜单扩窗不会污染拖动存档，重置同时清空新旧坐标并阻止菜单恢复旧位置', async (context) => {

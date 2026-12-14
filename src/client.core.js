@@ -330,7 +330,7 @@ function renderUpdateCard() {
   notesBox.innerHTML = renderMarkdown(baseUpdateNotes())
   updCard.appendChild(notesBox)
   if (phase === 'done') {
-    updCard.appendChild(mk('pre', 'white-space:pre-wrap;margin:8px 0 0;max-height:120px;overflow:auto;background:rgba(103,126,183,.07);border:1px solid var(--dsw-alias-border-l1,rgba(71,91,145,.18));border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.55;', '──── 更新输出 ────\n' + (updateState.output || '(无输出)') + '\n\n请重启 DSH 使新版本生效。'))
+    updCard.appendChild(mk('pre', 'white-space:pre-wrap;margin:8px 0 0;max-height:120px;overflow:auto;background:rgba(103,126,183,.07);border:1px solid var(--dsw-alias-border-l1,rgba(71,91,145,.18));border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.55;', '──── 更新输出 ────\n' + (updateState.output || '(无输出)')))
   } else if (lastUpdateError) {
     // 失败输出可能是一整段 pnpm 日志，必须限高滚动，否则卡片被拉到离谱长
     updCard.appendChild(mk('pre', 'white-space:pre-wrap;margin:8px 0 0;max-height:120px;overflow:auto;background:rgba(103,126,183,.07);border:1px solid var(--dsw-alias-border-l1,rgba(71,91,145,.18));border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.55;', '❌ 上次更新失败：' + friendlyUpdateError(lastUpdateError)))
@@ -363,7 +363,7 @@ function renderUpdateCard() {
     var elapsedS = prog && prog.elapsedMs ? Math.round(prog.elapsedMs / 1000) : 0
     actions.appendChild(mk('span', 'color:var(--dsw-alias-label-secondary,#42506b);font-size:13px;', '⏳ 正在更新，请勿关闭 DSH…' + (elapsedS ? '（已进行 ' + elapsedS + ' 秒）' : '')))
   } else if (phase === 'done') {
-    actions.appendChild(mk('span', 'color:#2fa24c;font-weight:600;font-size:13px;', '✔ 请重启 DSH 后生效'))
+    actions.appendChild(mk('span', 'color:#2fa24c;font-weight:600;font-size:13px;', updateState.applied ? '✔ 更新已生效' : '✔ 请重启 DSH 后生效'))
   } else if (latestInfo.needsCleanReinstall) {
     var upgrade = mk('button', 'padding:6px 14px;border-radius:8px;border:none;background:var(--dsw-alias-brand-primary,#526aa8);color:#fff;cursor:pointer;font-size:13px;font-family:inherit;', '查看升级说明')
     upgrade.addEventListener('click', function () { window.open('https://github.com/Gin-7/dsh-pet-remielle#升级', '_blank') })
@@ -392,9 +392,9 @@ function friendlyUpdateError(msg) {
   }
   return s + '\n\n💡 建议手动更新。'
 }
-function finishUpdateSuccess(output) {
+function finishUpdateSuccess(output, application) {
   stopUpdateWatchdog()
-  updateState = { phase: 'done', output: output || '' }
+  updateState = { phase: 'done', output: output || '', applied: application === 'applied' }
   updBubble.style.display = 'none'
   renderUpdateCard()
 }
@@ -455,7 +455,7 @@ function runSelfUpdate() {
     .then(function (r) { return r.json().catch(function () { return null }).then(function (j) { return { ok: r.ok, j: j } }) })
     .then(function (res) {
       if (res.ok && res.j && res.j.ok) {
-        finishUpdateSuccess(res.j.output || '')
+        finishUpdateSuccess(res.j.output || '', res.j.application)
       } else {
         // 失败：回到常规视图（保留重试按钮），错误信息进 notes
         failUpdate((res.j && res.j.output) || ('请求失败' + (res.ok ? '' : '（HTTP 错误）')))
@@ -503,11 +503,10 @@ onPluginGone(function () {
 })
 
 /** Poll the host state endpoint once; resolves to the snapshot or null. */
-var lastStateHttpStatus = 0
-function fetchState() {
+function fetchState(onStatus) {
   return fetch(STATE_ENDPOINT, { cache: 'no-store' })
     .then(function (response) {
-      lastStateHttpStatus = response.status
+      onStatus?.(response.status)
       if (!response.ok) throw new Error('state request failed: ' + response.status)
       return response.json()
     })
@@ -533,6 +532,35 @@ function patchConfigFields(patch) {
 
 function patchConfig(field, next) {
   return patchConfigFields({ [field]: next })
+}
+
+var desktopStates = {
+  starting: { label: '桌面窗口启动中', busy: true },
+  ready: { label: '桌面窗口已就绪', busy: true },
+  retrying: { label: '正在重试桌面窗口', busy: true },
+  downloading: { label: '正在下载运行时', busy: true },
+  updating: { label: '插件更新中', busy: true },
+  'restart-required': { label: '请重启 DSH 后使用桌面模式' },
+  'update-failed': { label: '请先检查插件更新结果' },
+  'missing-runtime': { label: '未找到运行时', retryable: true },
+  'download-failed': { label: '运行时下载失败', retryable: true },
+  'start-failed': { label: '桌面启动失败', retryable: true },
+  'stop-failed': { label: '旧窗口未退出', busy: true },
+  timeout: { label: '桌面启动超时', retryable: true },
+  exited: { label: '桌面窗口已退出', retryable: true },
+  inactive: { label: '桌面窗口未运行', retryable: true },
+}
+var desktopListeners = new Set()
+var currentDesktopStatus = null
+function desktopStatusOf(snapshot) {
+  if (snapshot.desktopActive) return 'ready'
+  if (!snapshot.desktopMode) return 'off'
+  return Object.hasOwn(desktopStates, snapshot.desktopStatus) && snapshot.desktopStatus !== 'ready' ? snapshot.desktopStatus : 'inactive'
+}
+function retryDesktop() {
+  return fetch(DESKTOP_ENDPOINT + '/start', { method: 'POST' })
+    .then(function (response) { return response.ok })
+    .catch(function () { return false })
 }
 
 function patchPet(id, patch) {
@@ -858,6 +886,13 @@ function PetsSection(props) {
   var runtimeMsgState = React.useState(null)     // { tone:'ok'|'error', text }
   var runtimeMsg = runtimeMsgState[0]
   var setRuntimeMsg = runtimeMsgState[1]
+  var desktopState = React.useState(currentDesktopStatus)
+  var desktopStatus = desktopState[0]
+  React.useEffect(function () {
+    desktopListeners.add(desktopState[1])
+    desktopState[1](currentDesktopStatus)
+    return function () { desktopListeners.delete(desktopState[1]) }
+  }, [])
   var refreshRuntime = function () {
     fetch(RUNTIME_ENDPOINT, { cache: 'no-store' })
       .then(function (response) { return response.ok ? response.json() : null })
@@ -1263,18 +1298,30 @@ function PetsSection(props) {
           type: 'button',
           className: 'rm2-pet-btn',
           style: { fontSize: 12, padding: '3px 10px', flexShrink: 0 },
-          disabled: !exists || !!runtimeBusy || (runtime && runtime.desktopRunning === true),
+          disabled: !exists || !!runtimeBusy || (desktopStatus === null ? runtime.desktopRunning : desktopStates[desktopStatus]?.busy === true),
           onClick: function () { clearRuntimeDir(target) },
         }, runtimeBusy === target ? '清理中…' : '清除'),
       ),
     )
   }
+  var preferDesktop = desktopStatus === null ? v.desktopMode === true : desktopStatus !== 'off'
   var desktopTab = React.createElement('div', null,
-    React.createElement(Field, { label: '桌面悬浮模式', hint: '用独立置顶窗口显示宠物（需要 Electron 运行时）。' },
-      React.createElement(Switch, { checked: v.desktopMode === true, disabled: !config, onChange: function (val) { write('desktopMode', val) } }),
+    React.createElement(Field, { label: '桌面悬浮模式', hint: '开启后优先使用独立置顶窗口，窗口就绪前保留网页宠物。' },
+      React.createElement(Switch, { checked: preferDesktop, disabled: !config, onChange: function (val) { write('desktopMode', val) } }),
     ),
-    v.desktopMode
-      ? React.createElement('p', { style: { margin: '8px 0 0', opacity: 0.6, fontSize: 12 } }, '桌面窗口支持拖动、滚轮缩放、双击画画。关闭后回到页面内展示。')
+    preferDesktop
+      ? React.createElement('div', { role: 'status', style: { marginTop: 8, fontSize: 12 } },
+          desktopStates[desktopStatus]?.label || '正在读取窗口状态',
+          desktopStates[desktopStatus]?.retryable ? React.createElement('button', {
+            type: 'button', className: 'rm2-pet-btn', style: { marginLeft: 8 },
+            onClick: function () {
+              setRuntimeMsg(null)
+              retryDesktop().then(function (ok) {
+                if (!ok) setRuntimeMsg({ tone: 'error', text: '重试请求失败，请检查 DSH 连接。' })
+              })
+            },
+          }, '重试') : null,
+        )
       : null,
     // ---- 桌面运行时（缓存路径 / 占用 / 清理）----
     React.createElement('div', { style: { marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.06))', display: 'grid', gap: 8 } },
@@ -1293,7 +1340,7 @@ function PetsSection(props) {
         : React.createElement('div', { style: { display: 'grid', gap: 10 } },
             runtimeRow('Electron 运行时缓存', runtime.cache, 'cache'),
             runtimeRow('窗口数据（userData）', runtime.userData, 'userData'),
-            runtime.desktopRunning
+            desktopStatus === 'ready'
               ? React.createElement('p', { style: { margin: 0, opacity: 0.6, fontSize: 11 } },
                   '当前桌面悬浮窗正在运行，需先关闭桌面模式才能清理运行时或窗口数据。')
               : null,
@@ -1357,7 +1404,7 @@ function PetsSection(props) {
       ? React.createElement('p', { style: { margin: '10px 0 0', opacity: 0.7, fontSize: 12 } }, '检查更新失败：' + (updMsg === 'error' ? '无法连接 GitHub，请稍后重试或检查网络/代理。' : updMsg.replace('error:', '') + '，请稍后重试或检查网络/代理。'))
       : null,
     React.createElement('p', { style: { margin: '14px 0 0', opacity: 0.5, fontSize: 12 } },
-      '更新检查通过 GitHub API 获取最新版本；桌面悬浮窗等运行时随插件一同更新。更新完成后需重启 DSH 生效。'),
+      '更新完成后请查看生效提示。只有提示需要重启时，才需重启 DSH。'),
     // 反馈区（原独立"反馈"标签页并入"关于"）；版本号已在上方展示，不再重复
     React.createElement('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.06))' } },
       React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 } },
@@ -1674,11 +1721,15 @@ function mountPet(ctx) {
     confirmOk.textContent = '下载中…'
     confirmCancel.style.display = 'none'
     confirmProgress.style.display = 'block'
-    fetch(DESKTOP_ENDPOINT + '/confirm-download', { method: 'POST' }).catch(function () {
+    fetch(DESKTOP_ENDPOINT + '/confirm-download', { method: 'POST' }).then(function (response) {
+      if (!response.ok) throw new Error('下载请求已失效')
+    }).catch(function () {
+      if (!awaitingDownloadConfirmation) return
       confirmOk.disabled = false
       confirmOk.textContent = '开始下载'
       confirmCancel.style.display = ''
-      confirmProgress.style.display = 'none'
+      confirmProgress.style.display = 'block'
+      confirmPctText.textContent = '下载请求失败，请重试或取消。'
     })
   })
   var menu = mk('div', '')
@@ -1709,22 +1760,7 @@ function mountPet(ctx) {
   var balanceRequested = false
   var manualOverride = null
   var paused = false
-  // 初始即隐藏：宠物显隐由快照驱动（desktopActive/desktopMode/enabled/hidden），
-  // 挂载后先渲染再隐藏会让桌面模式下打开网页时闪现一下右下角宠物。
   var hidden = true
-  var pendingDesktopHide = false
-  // 桌面模式切换后的宽限期：桌面窗迟迟未激活（Electron 缺失/下载失败/启动崩溃）
-  // 时自动取消网页宠物的隐藏，避免“页面隐藏+桌面不存在”双端皆无宠物
-  var desktopHideTimer = null
-  function armDesktopHideTimer() {
-    if (desktopHideTimer) window.clearTimeout(desktopHideTimer)
-    desktopHideTimer = window.setTimeout(function () {
-      desktopHideTimer = null
-      if (!pendingDesktopHide) return
-      pendingDesktopHide = false
-      if (lastSnapshot) applySnapshot(lastSnapshot)
-    }, 15000)
-  }
   var lockedNow = false
   var petDragging = false
   function syncPetCursor() {
@@ -2071,7 +2107,7 @@ function mountPet(ctx) {
   }
   /**
    * 「当前正在看的会话已完成」即已读。这是**副作用**，不能挂在渲染路径里：桌面模式下
-   * applySnapshot 会因 `desktopActive` / `pendingDesktopHide` 提前 return（隐藏页面宠物），
+   * applySnapshot 会因 `desktopActive` 提前 return（隐藏页面宠物），
    * 渲染连同 ack 一起被跳过，绿点就只剩手动点击才消。所以它在快照入口处独立执行。
    */
   function ackCurrentSessionCompletion(snapshot) {
@@ -2715,9 +2751,7 @@ function mountPet(ctx) {
   function schedulePulseFallback(snapshot) {
     if (!snapshot.pulseUntil || snapshot.pulseUntil <= Date.now()) return
     window.clearTimeout(pulseFallbackTimer)
-    pulseFallbackTimer = window.setTimeout(function () {
-      fetchState().then(applySnapshot)
-    }, snapshot.pulseUntil - Date.now() + 60)
+    pulseFallbackTimer = window.setTimeout(poll, snapshot.pulseUntil - Date.now() + 60)
   }
 
   /** Single entry point for both polling and the SSE stream. */
@@ -2792,10 +2826,18 @@ function mountPet(ctx) {
       }
       return
     }
-    var wasDesktopMode = lastSnapshot && lastSnapshot.desktopMode === true
     lastSnapshot = snapshot
-    // 已读是副作用，必须在渲染短路（desktopActive / pendingDesktopHide）之前处理：
-    // 桌面模式下页面宠物被隐藏、渲染整段跳过，但"我看着它完成"这件事仍然成立。
+    var status = desktopStatusOf(snapshot)
+    if (status !== 'missing-runtime' && status !== 'downloading'
+      && (awaitingDownloadConfirmation || confirmCancel.style.display === 'none')) {
+      awaitingDownloadConfirmation = false
+      confirmOverlay.style.display = 'none'
+    }
+    if (currentDesktopStatus !== status) {
+      currentDesktopStatus = status
+      desktopListeners.forEach(function (listener) { listener(status) })
+      if (menuOpen && !snapshot.desktopActive) openMenuAt()
+    }
     ackCurrentSessionCompletion(snapshot)
     // 余额控制器：初始化/同步用量模式；用量子开关关闭时停掉 60s 轮询
     if (window.__petBalance) {
@@ -2811,33 +2853,8 @@ function mountPet(ctx) {
     // The desktop pet window is showing; keep the page pet hidden to avoid
     // two pets on screen. Restores automatically when the window goes away.
     if (snapshot.desktopActive === true) {
-      pendingDesktopHide = false
-      if (desktopHideTimer) { window.clearTimeout(desktopHideTimer); desktopHideTimer = null }
-      if (root.style.display !== 'none') {
-        root.style.display = 'none'
-        hidePetTip()
-        closeMenu()
-      }
+      if (!hidden) setHidden(true)
       return
-    }
-    if (snapshot.desktopMode === true && !wasDesktopMode) {
-      pendingDesktopHide = true
-      armDesktopHideTimer()
-    }
-    if (snapshot.desktopMode !== true) {
-      pendingDesktopHide = false
-      if (desktopHideTimer) { window.clearTimeout(desktopHideTimer); desktopHideTimer = null }
-    }
-    if (pendingDesktopHide) {
-      if (root.style.display !== 'none') {
-        root.style.display = 'none'
-        hidePetTip()
-        closeMenu()
-      }
-      return
-    }
-    if (root.style.display === 'none' && !hidden) {
-      setHidden(false)
     }
     applyVisuals(snapshot)
     if (!positionRestored) {
@@ -2895,6 +2912,8 @@ function mountPet(ctx) {
   // 太长则僵尸桌宠在停用后可见太久。404 = 路由被注销 = 插件已停用；
   // 网络错误/连接拒绝 = 宿主网关重启，不算。
   var stateGoneStreak = 0
+  var nextStateRequest = 0
+  var appliedStateRequest = 0
   var STATE_GONE_STREAK_LIMIT = 5
   var seenBootId = null
 
@@ -2916,6 +2935,8 @@ function mountPet(ctx) {
       } catch (err) {
         return
       }
+      if (!snapshot?.kind || snapshot.kind === 'download') appliedStateRequest = ++nextStateRequest
+      if (snapshot && !snapshot.kind) stateGoneStreak = 0
       applySnapshot(snapshot, true)
     }
     // 连接一断就立刻补一次轮询（issue #34）：插件停用时 hub.close() 掐断 SSE，
@@ -3178,14 +3199,17 @@ function mountPet(ctx) {
     if (disposed) return
     // 世代过期（插件已重新求值）：旧实例自拆，避免页面里残留第二只宠物
     if (window.__rm2PetGeneration !== generation) { teardownPetClient(); return }
-    fetchState().then(function (snapshot) {
-      if (disposed) return
+    var request = ++nextStateRequest
+    var httpStatus
+    fetchState(function (status) { httpStatus = status }).then(function (snapshot) {
+      if (disposed || request < appliedStateRequest) return
+      appliedStateRequest = request
       if (snapshot) {
         stateGoneStreak = 0
         applySnapshot(snapshot, true)
         return
       }
-      if (lastStateHttpStatus === 404) {
+      if (httpStatus === 404) {
         stateGoneStreak += 1
         // 首次 404 就先藏匿（不等自毁）：告别帧没送到的兜底，插件停用时
         // 桌宠秒隐。若是宿主路由重挂的瞬时 404，下一次 200 会按正常快照
@@ -3441,26 +3465,24 @@ function mountPet(ctx) {
     // ---- 动作与模式 ----
     menu.appendChild(makeActionRow('画画', function () { playDraw(); closeMenu() }))
     menu.appendChild(makeActionRow('重置位置', function () { resetPos(); closeMenu() }))
-    menu.appendChild(makeToggleRow('桌面悬浮模式', lastSnapshot ? lastSnapshot.desktopMode === true : false, function () {
-      // 一律以 desktopMode 配置为源：显示即配置值，点击即翻转配置。
-      // 不读桌面窗口运行时状态（desktopActive），避免异步失步造成“没同步”。
-      // 桌面端菜单同名同义（勾选态就是「当前在桌面模式」），不再一端叫
-      // 「桌面悬浮模式」另一端叫「切换到网页模式」。
-      var target = lastSnapshot ? !(lastSnapshot.desktopMode === true) : false
-      void patchConfig('desktopMode', target)
-      if (lastSnapshot) lastSnapshot = { ...lastSnapshot, desktopMode: target }
-      if (target) {
-        pendingDesktopHide = true
-        armDesktopHideTimer()
-        if (root.style.display !== 'none') {
-          root.style.display = 'none'
-          closeMenu()
-        }
+    if (snap && snap.desktopMode) {
+      var state = desktopStates[desktopStatusOf(snap)]
+      if (state.retryable) {
+        var retry = makeActionRow(state.label + ' · 点击重试', function () {
+          retryDesktop().then(function (ok) {
+            if (!ok) retry.firstChild.textContent = '请求失败 · 点击重试'
+          })
+        })
+        menu.appendChild(retry)
       } else {
-        pendingDesktopHide = false
-        if (desktopHideTimer) { window.clearTimeout(desktopHideTimer); desktopHideTimer = null }
+        var progress = makeRow(state.label)
+        progress.classList.add('rm2-pet-menu-status')
+        menu.appendChild(progress)
       }
-      buildMenuContent()
+    }
+    menu.appendChild(makeActionRow(snap && snap.desktopMode ? '关闭桌面悬浮模式' : '开启桌面悬浮模式', function () {
+      void patchConfig('desktopMode', !(lastSnapshot && lastSnapshot.desktopMode))
+      closeMenu()
     }))
   }
 
@@ -3584,7 +3606,6 @@ function mountPet(ctx) {
     if (pulseFallbackTimer) window.clearTimeout(pulseFallbackTimer)
     if (confirmHideTimer) window.clearTimeout(confirmHideTimer)
     if (updatePollTimer) window.clearInterval(updatePollTimer)
-    if (desktopHideTimer) { window.clearTimeout(desktopHideTimer); desktopHideTimer = null }
     for (const field of Object.keys(visualTimers)) window.clearTimeout(visualTimers[field])
     visualTimers = {}
     visualHold = {}

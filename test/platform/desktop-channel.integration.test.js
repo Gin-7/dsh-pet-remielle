@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import channelApi from '../../src/desktop-channel.cjs'
-import { ASSETS_PREFIX, CONFIG_ENDPOINT, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT } from '../../src/index.js'
-import { startHost } from '../helpers/host.mjs'
+import { DesktopWindow } from '../../src/desktop-window.js'
+import { setSelfUpdateHooks, updateHandler } from '../../src/self-update.js'
+import { ASSETS_PREFIX, CONFIG_ENDPOINT, DESKTOP_ENDPOINT, DESKTOP_READY_TIMEOUT_MS, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT } from '../../src/index.js'
+import { invoke, startHost } from '../helpers/host.mjs'
 
 const { DESKTOP_ORIGIN, OPEN_WEB_PATH, READY_PATH, openDesktopChannel, requestDesktopChannel, isDesktopRequest } = channelApi
 
@@ -58,6 +60,90 @@ test('private desktop transport limits renderer actions and delivers live state 
   assert.equal(pending.webClients, 0)
   assert.equal(frames.some(frame => frame.kind === 'session-action'), false)
   assert.equal(frames.at(-1).kind, 'plugin-gone')
+})
+
+test('桌面超时重试有上限，手动恢复后能处理意外退出，停用时取消重试', async context => {
+  const windows = []
+  const previous = process.env.DSH_PET_ELECTRON
+  process.env.DSH_PET_ELECTRON = process.execPath
+  context.after(() => {
+    if (previous === undefined) delete process.env.DSH_PET_ELECTRON
+    else process.env.DSH_PET_ELECTRON = previous
+  })
+  context.mock.method(DesktopWindow.prototype, 'start', function () { windows.push(this) })
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const config = { desktopMode: true }
+  const listeners = new Set()
+  const scope = {
+    get: () => config,
+    watch(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    update(patch) {
+      Object.assign(config, patch)
+      for (const listener of listeners) listener(config)
+    },
+  }
+  const host = startHost(context, { settings: { register: () => scope } })
+  const advance = async ms => {
+    context.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+    return (await invoke(host.routes.get(STATE_ENDPOINT))).body
+  }
+  const action = name => invoke(host.routes.get(DESKTOP_ENDPOINT), 'POST', undefined, { url: `${DESKTOP_ENDPOINT}/${name}` })
+  assert.equal((await advance(0)).desktopStatus, 'starting')
+  for (const delay of [1000, 3000]) {
+    assert.equal((await advance(DESKTOP_READY_TIMEOUT_MS)).desktopStatus, 'retrying')
+    assert.equal((await advance(delay)).desktopStatus, 'starting')
+  }
+  assert.equal((await advance(DESKTOP_READY_TIMEOUT_MS)).desktopStatus, 'timeout')
+  assert.equal((await advance(60000)).desktopActive, false)
+  assert.equal(windows.length, 3)
+  await action('start')
+  await advance(0)
+  const current = windows.at(-1)
+  const response = await requestDesktopChannel(current.channel, new Request(DESKTOP_ORIGIN + READY_PATH, { method: 'POST' }))
+  assert.equal((await response.json()).desktopActive, true)
+  assert.equal((await advance(DESKTOP_READY_TIMEOUT_MS)).desktopStatus, 'ready')
+  current.channel.close()
+  current.onExit(current, 1)
+  assert.equal((await advance(0)).desktopStatus, 'retrying')
+  await action('stop')
+  await advance(60000)
+  assert.equal(windows.length, 4)
+  await action('start')
+  await advance(0)
+  const closed = windows.at(-1)
+  closed.channel.close()
+  closed.onExit(closed, 0, true)
+  assert.equal((await advance(60000)).desktopStatus, 'inactive')
+  assert.equal(windows.length, 5)
+
+  let answer = { result: { application: 'applied' } }
+  context.after(() => setSelfUpdateHooks({ manager: null, resolveInstall: null }))
+  setSelfUpdateHooks({
+    resolveInstall: () => ({ mode: 'registry' }),
+    manager: {
+      listVersions: () => ({ status: 'listed', versions: [{ bundle: true, version: '1.0.0' }] }),
+      async updateBundle() {
+        assert.equal((await advance(0)).desktopStatus, 'updating')
+        return answer
+      },
+    },
+  })
+  await action('start')
+  await advance(0)
+  assert.equal((await invoke(updateHandler, 'POST')).status, 200)
+  assert.equal((await advance(0)).desktopStatus, 'starting')
+  answer = { step: 'check', result: { application: 'failed', changed: false } }
+  assert.equal((await invoke(updateHandler, 'POST')).status, 500)
+  assert.equal((await advance(0)).desktopStatus, 'starting')
+  answer = { result: { application: 'restart-required' } }
+  assert.equal((await invoke(updateHandler, 'POST')).status, 200)
+  scope.update({ desktopMode: false })
+  assert.equal((await action('confirm-download')).status, 409)
+  scope.update({ desktopMode: true })
+  await action('start')
+  assert.equal((await advance(60000)).desktopStatus, 'restart-required')
+  assert.equal(windows.length, 8)
 })
 
 test('the desktop page can load its shared scripts and bundled artwork over the private channel', async (context) => {

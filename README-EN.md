@@ -125,6 +125,9 @@ dsh plugin --profile web add dsh-pet-remielle
 
 `desktopMode` is off by default. When enabled, a **transparent, always-on-top, frameless** Electron window displays the pet.
 
+- The switch saves your preference. The web pet stays visible until the desktop window reports that it is visible. Right-click the web pet or open the desktop settings to check the status, retry manually or turn desktop mode off.
+- After a startup timeout or unexpected exit, the plugin retries up to twice, waiting one second and then three seconds. The retry count resets after 30 seconds of stable operation to prevent crash loops. Closing the window manually stops automatic retries.
+- The window resumes when DSH confirms a live update or rollback. If the update requires a restart, the web pet remains available until DSH restarts.
 - Window supports dragging (position remembered), scroll-wheel zoom, double-click drawing, right-click menu.
 - The independent window uses a private local channel for assets, state and configuration. It does not need browser login cookies; the in-page pet stays visible until the first frame loads and the window is visible.
 - Status/balance bubbles match the web pet: stacked session cards, a single toggle dot, and the same tooltips; `✓` clicks Allow once when a web client is connected. Offline approvals are not replayed.
@@ -145,9 +148,9 @@ On Windows, if Electron exits with `0x80000003` before the window is ready, Remi
 
 | Platform | Desktop float | In-page pet |
 |---|---|---|
-| Windows x64 | ✓ (Electron transparent window) | Hidden when desktop mode is on |
-| macOS (arm64 / x64) | ✓ (matching darwin runtime) | Hidden when desktop mode is on |
-| Linux x64 | ✓ (matching linux runtime) | Hidden when desktop mode is on |
+| Windows x64 | ✓ (Electron transparent window) | Hidden once the window is ready |
+| macOS (arm64 / x64) | ✓ (matching darwin runtime) | Hidden once the window is ready |
+| Linux x64 | ✓ (matching linux runtime) | Hidden once the window is ready |
 
 ---
 

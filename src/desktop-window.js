@@ -246,6 +246,10 @@ export class DesktopWindow {
       },
     })
     this.child = child
+    let userClosed = false
+    child.on('message', message => {
+      if (message?.type === 'pet-window-closed') userClosed = true
+    })
     let exitNotified = false
     const notifyExit = () => {
       if (exitNotified) return
@@ -273,7 +277,7 @@ export class DesktopWindow {
       const code = child.exitCode
       const signal = child.signalCode
       this.logger.info?.(`dsh-pet-remielle: pet window exited (code=${code === null ? 'signal:' + String(signal) : code}${superseded ? ', superseded by a newer window' : ''})`)
-      if (!superseded) this.onExit?.(this, stopped ? null : code)
+      if (!superseded) this.onExit?.(this, stopped ? null : code, userClosed)
     }
     const forward = (stream, dest) => {
       if (!stream || typeof stream.on !== 'function' || !dest || typeof dest.write !== 'function') return
