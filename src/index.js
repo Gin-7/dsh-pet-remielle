@@ -47,7 +47,7 @@ import { statusCopy } from './status-copy.js'
 import { localHostOk } from './local-access.js'
 import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.js'
 
-const { compareSessions } = createRequire(import.meta.url)('./session-order.cjs')
+const { compareSessions, requestSessionOf } = createRequire(import.meta.url)('./session-order.cjs')
 const { layoutConfig, layoutDefaults, unreadCopy } = createRequire(import.meta.url)('./bubble-title.cjs')
 const { DESKTOP_ORIGIN, OPEN_WEB_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
 const {
@@ -109,6 +109,7 @@ export const Config = Schema.object({
   bubbleIdleSec: Schema.number().min(0).max(120).step(5).default(60).description('气泡空闲多少秒后自动收起（0 或 120 = 常驻永不收起；5–115 秒）').volatile(),
   opacity: Schema.number().min(0.3).max(1).step(0.05).default(1).role('slider').description('透明度').volatile(),
   locked: Schema.boolean().default(false).description('锁定位置（禁止拖动）').volatile(),
+  openRequestOnClick: Schema.boolean().default(true).description('等待处理时单击桌宠打开对应会话').volatile(),
   paused: Schema.boolean().default(false).description('暂停动画').volatile(),
   hidden: Schema.boolean().default(false).description('隐藏桌宠').volatile(),
   includeSubagents: Schema.boolean().default(false).description('允许子 Agent 抢占宠物状态').volatile(),
@@ -143,6 +144,7 @@ export const defaults = Object.freeze({
   bubbleIdleSec: 60,
   opacity: 1,
   locked: false,
+  openRequestOnClick: true,
   paused: false,
   hidden: false,
   includeSubagents: false,
@@ -178,6 +180,7 @@ export function publicConfig(config = {}) {
     bubbleIdleSec: config.bubbleIdleSec ?? defaults.bubbleIdleSec,
     opacity: config.opacity ?? defaults.opacity,
     locked: config.locked ?? defaults.locked,
+    openRequestOnClick: config.openRequestOnClick ?? defaults.openRequestOnClick,
     paused: config.paused ?? defaults.paused,
     hidden: config.hidden ?? defaults.hidden,
     includeSubagents: config.includeSubagents ?? defaults.includeSubagents,
@@ -306,7 +309,7 @@ async function readJsonBody(req) {
 export const CONFIG_PATCH_FIELDS = Object.freeze([
   'enabled', 'scale', 'mirror', 'bubbleScaleSync', 'bubbleScaleRatio', 'bubbleFixedSize',
   ...Object.keys(layoutDefaults),
-  'opacity', 'locked', 'paused', 'hidden', 'includeSubagents', 'showBubble', 'showBubbleStatus',
+  'opacity', 'locked', 'openRequestOnClick', 'paused', 'hidden', 'includeSubagents', 'showBubble', 'showBubbleStatus',
   'showBubbleUsage', 'usageMode', 'platformToken', 'bubbleIdleSec', 'desktopMode', 'posX', 'posY',
   'posRelX', 'posRelY', 'posAnchorX', 'posGapX', 'posAnchorY', 'posGapY', 'desktopX', 'desktopY',
 ])
@@ -392,7 +395,9 @@ export function streamClientOf(reqUrl) {
   }
 }
 
-export function createSessionOpenHandler({ notify, onUndelivered, isKnownSession, isApprovalPending }) {
+export function createSessionOpenHandler({
+  notify, onUndelivered, isKnownSession, isApprovalPending, isRequestPending, desktopHost, open = openBrowser,
+}) {
   return async (req, res) => {
     if (!localOnly(req, res)) return
     if (req.method !== 'POST') {
@@ -405,6 +410,15 @@ export function createSessionOpenHandler({ notify, onUndelivered, isKnownSession
       if (!sessionId) throw new Error('sessionId must be a non-empty string')
       if (isKnownSession && !isKnownSession(sessionId)) {
         jsonResponse(res, 403, { ok: false, error: 'unknown or expired session' })
+        return
+      }
+      const petClick = body.petClick === true
+      if (petClick && (!isDesktopRequest(req) || body.approve === true || body.completed === true)) {
+        jsonResponse(res, 403, { ok: false, error: 'invalid pet click' })
+        return
+      }
+      if (petClick && !isRequestPending?.(sessionId)) {
+        jsonResponse(res, 409, { ok: false, error: 'session request is no longer pending' })
         return
       }
       if (body.approve === true && isApprovalPending && !isApprovalPending(sessionId, body.approvalId)) {
@@ -422,7 +436,16 @@ export function createSessionOpenHandler({ notify, onUndelivered, isKnownSession
       }
       const delivered = notify(action) > 0
       if (!delivered && !action.approve) onUndelivered?.(action)
-      jsonResponse(res, 200, { ok: true, delivered })
+      const result = { ok: true, delivered }
+      if (petClick && desktopHost) {
+        try {
+          await open('dsh://open')
+          result.desktopOpened = true
+        } catch {
+          result.desktopOpened = false
+        }
+      }
+      jsonResponse(res, 200, result)
     } catch (error) {
       jsonResponse(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
     }
@@ -906,6 +929,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       ...layoutConfig(config),
       opacity: config.opacity,
       locked: config.locked === true,
+      openRequestOnClick: config.openRequestOnClick !== false,
       bubble: config.showBubble !== false,
       // 客户端统一读 showBubble（与配置字段同名）；bubble 为旧字段别名，保留兼容
       showBubble: config.showBubble !== false,
@@ -2062,6 +2086,9 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           kind: 'exact',
           path: SESSION_OPEN_ENDPOINT,
           handler: createSessionOpenHandler({
+            desktopHost: hostService(httpCtx, 'profileContext')?.name === 'desktop',
+            isRequestPending: (id) => settings.get().openRequestOnClick !== false
+              && visibleStates().some((entry) => requestSessionOf(entry) === id),
             isKnownSession: (id) => !!ctx.sessions?.get?.(id) || completionQueue.has(id)
               || visibleStates().some((entry) => entry.sessionId === id),
             isApprovalPending: (id, approvalId) => !!approvalId && visibleStates().some((entry) =>

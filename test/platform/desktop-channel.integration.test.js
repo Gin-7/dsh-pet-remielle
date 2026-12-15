@@ -4,7 +4,7 @@ import { createContext, runInContext } from 'node:vm'
 import channelApi from '../../src/desktop-channel.cjs'
 import { DesktopWindow } from '../../src/desktop-window.js'
 import { setSelfUpdateHooks, updateHandler } from '../../src/self-update.js'
-import { ASSETS_PREFIX, CONFIG_ENDPOINT, DESKTOP_ENDPOINT, DESKTOP_READY_TIMEOUT_MS, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT } from '../../src/index.js'
+import { ASSETS_PREFIX, CONFIG_ENDPOINT, createSessionOpenHandler, DESKTOP_ENDPOINT, DESKTOP_READY_TIMEOUT_MS, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT } from '../../src/index.js'
 import { invoke, startHost } from '../helpers/host.mjs'
 
 const { DESKTOP_ORIGIN, OPEN_WEB_PATH, READY_PATH, openDesktopChannel, requestDesktopChannel, isDesktopRequest } = channelApi
@@ -49,9 +49,23 @@ test('private desktop transport limits renderer actions and delivers live state 
   const session = { header: { id: 'work' } }
   const emit = host.listeners.get('session/event')
   emit(session, { seq: 1, type: 'turn/start', data: { turn: 1 } })
+  const petClick = { sessionId: 'work', petClick: true }
+  const click = body => render(SESSION_OPEN_ENDPOINT, 'POST', { ...petClick, ...body })
+  assert.equal((await click()).status, 409)
   emit(session, { seq: 2, type: 'approval/asked', data: { id: 'pending', toolName: 'bash' } })
+  assert.equal((await click({ approve: true, approvalId: 'pending' })).status, 403)
+  assert.deepEqual(await (await click()).json(), { ok: true, delivered: false })
   const action = await render(SESSION_OPEN_ENDPOINT, 'POST', { sessionId: 'work', approve: true, approvalId: 'pending' })
   assert.deepEqual(await action.json(), { ok: true, delivered: false })
+  const opened = []
+  const desktop = createSessionOpenHandler({
+    desktopHost: true, isRequestPending: () => true, notify: payload => { assert.equal(payload.approve, false); return 1 },
+    open: async url => { opened.push(url) },
+  })
+  host.routes.set(SESSION_OPEN_ENDPOINT, desktop)
+  assert.equal((await invoke(desktop, 'POST', petClick)).status, 403)
+  assert.deepEqual(await (await click({ url: 'https://example.invalid' })).json(), { ok: true, delivered: true, desktopOpened: true })
+  assert.deepEqual(opened, ['dsh://open'])
   host.close()
   const frames = (await stream.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
   assert.equal(frames[0].scale, 1)
