@@ -37,10 +37,7 @@
     display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
   }
   .rm2-pet-bubbles {
-    position: relative;
-    margin-bottom: 16px;
-    width: fit-content;
-    max-width: 453px;
+    position: absolute;
     display: none;
     flex-direction: column;
     align-items: center;
@@ -50,28 +47,20 @@
     transition: transform .28s ease, opacity .28s ease;
     transform-origin: 50% 100%;
   }
-  .rm2-pet-bubbles.bubble-collapsed {
-    transform: translateY(18px) scale(.12);
+  .rm2-pet-bubbles.bubble-collapsed, .rm2-bubble-balance.bubble-collapsed {
+    transform: scale(.12);
     opacity: 0;
-    pointer-events: none;
+    pointer-events: none !important;
   }
   .rm2-pet-bubbles.bubble-collapsed .rm2-pet-bubble { pointer-events: none; }
-  /* 用量单气泡（不在牌叠里）同样随空闲收起 */
-  .rm2-pet-bubble.bubble-collapsed {
-    transform: translateY(18px) scale(.12);
-    opacity: 0;
-    pointer-events: none;
-    transition: transform .28s ease, opacity .28s ease;
-    transform-origin: 50% 100%;
-  }
   .rm2-pet-bubble {
     display: none;
-    position: relative;
-    margin-bottom: 13px;
+    position: absolute;
+    flex-direction: column;
+    justify-content: center;
     box-sizing: border-box;
-    min-width: 200px;
-    max-width: 453px;
-    padding: 16px 27px 16px 40px;
+    min-width: 0;
+    padding: 10px 27px 10px 40px;
     border-radius: 29px;
     background: #fff0f5;
     border: 1px solid rgba(240, 120, 160, .45);
@@ -83,17 +72,15 @@
     cursor: default;
   }
   .rm2-pet-bubbles .rm2-pet-bubble {
-    margin: 0;
-    width: fit-content;
-    height: 91px;
-    min-height: 91px;
+    position: relative;
     box-shadow: var(--rm2-glow);
     pointer-events: auto;
     cursor: pointer;
     overflow: hidden;
-    transition: width .18s ease, opacity .18s ease;
+    transition: opacity .18s ease;
   }
-  .rm2-pet-bubble-title { font-weight: 600; color: #b03a60; min-width: 0; flex: none; white-space: nowrap; overflow: visible; text-overflow: clip; line-height: 1.35; }
+  .rm2-pet-bubbles .rm2-pet-bubble.summary-backboard { position: absolute; left: 0; bottom: 0; padding: 0; }
+  .rm2-pet-bubble-title { font-weight: 600; color: #b03a60; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }
   .rm2-pet-bubble-detail { color: #c2607f; margin-top: 3px; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   /* 自绘悬停提示浮层：原生 title 不吃 setZoomFactor，高缩放屏（如 200%）上文字过小。
      阴影与菜单同套，不用网页 8/24。 */
@@ -117,12 +104,10 @@
      组合（用户开了系统深色但 DSH 用浅色主题），两套规则打架会让两端配色随机漂移。 */
   html[data-host-theme="dark"] .rm2-pet-tip { background: #48142a; border-color: rgba(255, 150, 185, .42); color: #ffd6e4; }
   .rm2-pet-bubble-header { display: flex; align-items: center; min-width: 0; min-height: 29px; }
-  .rm2-pet-bubble.title-clipped .rm2-pet-bubble-title { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .rm2-pet-bubble-action { display: inline-flex; flex: none; order: 2; align-items: center; justify-content: center; width: 29px; height: 29px; margin-left: 11px; margin-right: 0; border-radius: 50%; background: #e8508a; color: #fff; font-size: 20px; font-weight: 700; line-height: 1; }
   .rm2-pet-bubble-action svg { width: 20px; height: 20px; display: block; }
   .rm2-pet-bubble-completion { display: none; flex: none; width: 16px; height: 16px; margin-right: 13px; border-radius: 50%; background: #35c979; box-shadow: 0 0 0 4px rgba(53,201,121,.18); }
   .rm2-pet-bubble.completed .rm2-pet-bubble-completion { display: inline-flex; }
-  .rm2-pet-bubble.idle-placeholder { height: 61px; min-height: 61px; padding-top: 15px; padding-bottom: 15px; }
   /* 背板只露底部 11px，卡片 overflow:hidden + 29px 圆角：right:16/bottom:0 落在圆弧外会裁字。
      右移到圆角起点之外（right:32）并给足行高。 */
   .rm2-pet-bubble-stack-count { display: none; position: absolute; right: 32px; bottom: 0; height: 10px; align-items: center; color: #f0a8c0; font-size: 9px; font-weight: 700; line-height: 10px; }
@@ -134,18 +119,15 @@
   .rm2-pet-bubble.top { border-color: #b03a60; box-shadow: var(--rm2-glow-top); }
   .rm2-pet-bubble.attention { border-color: #e8508a; animation: rm2-pet-attention 1.6s ease-in-out infinite; }
   @keyframes rm2-pet-attention { 0%,100% { box-shadow: 0 0 0 0 rgba(232,80,138,.35); } 50% { box-shadow: 0 0 0 6px rgba(232,80,138,0); } }
-  .rm2-bubble-dots { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center; pointer-events: auto; z-index: 120; }
+  .rm2-bubble-dots { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); display: flex; align-items: center; justify-content: center; z-index: 120; }
   .rm2-bubble-dot { width: 13px; height: 13px; border-radius: 50%; background: #e8508a; cursor: pointer; box-shadow: 0 0 0 3px rgba(255,255,255,.65); transition: transform .18s, background .18s; }
   .rm2-bubble-dot:hover { transform: scale(1.25); }
-  .rm2-bubble-balance { box-sizing: border-box; height: 91px; min-height: 91px; max-width: 440px; }
-  .rm2-bubble-balance .rm2-pet-bubble-title { line-height: 29px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .rm2-bubble-balance { transition: transform .28s ease, opacity .28s ease; }
+  .rm2-bubble-balance .rm2-pet-bubble-title { line-height: 29px; font-variant-numeric: tabular-nums; }
+  .rm2-bubble-balance .rm2-pet-bubble-detail:empty { display: none; }
   img { width: 180px; height: auto; display: block; }
-  /* 审批未送达 toast：单例提示条，悬在气泡堆叠上方（bottom 由 JS 按堆叠实时计算）；
-     pointer-events 放行桌面点击，z-index 低于右键菜单（#menu:999） */
   .rm2-pet-toast {
-    /* 水平锚在 400 基准中心（与 .pet 锚层同基准）：left:50% 会随菜单扩窗后
-       变宽的视口漂到新中心，宠物不动而 toast 横移 */
-    position: fixed; left: 200px;
+    position: fixed; box-sizing: border-box; width: max-content;
     display: none; align-items: center; gap: 8px;
     padding: 7px 16px 7px 9px;
     border-radius: 17px;
@@ -153,7 +135,7 @@
     border: 1px solid rgba(240, 120, 160, .55);
     box-shadow: var(--rm2-glow);
     font-size: 12px; color: #c2607f;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     pointer-events: none;
     z-index: 900;
     opacity: 0;
@@ -235,7 +217,7 @@
   <div class="menu" id="menu"></div>
   <div class="pet">
     <div class="rm2-pet-bubbles" id="bubbleStack" title=""></div>
-    <div class="rm2-pet-bubble top" id="bubble" style="position:relative;" title="">
+    <div class="rm2-pet-bubble top" id="bubble" title="">
       <div class="rm2-pet-bubble-title" id="title"></div>
       <div class="rm2-pet-bubble-detail" id="detail"></div>
       <div class="rm2-bubble-dots" id="bubbleDots" title="">
@@ -383,8 +365,10 @@
     function (fn, ms) { return window.setTimeout(fn, ms) },
     function (timer) { window.clearTimeout(timer) },
   )
-  var measureTextW = __bubbleTitle.measureTextW
-  var bubbleRowWidth = __bubbleTitle.bubbleRowWidth
+  var bubbleLayout = __bubbleTitle.createBubbleLayout(window, fitBubble)
+  var frontCard = null
+  var bubbleArea = null
+  var areaRequest = 0
   function switchBubblePage(p) {
     currentBubblePage = p
     syncDotTip()
@@ -501,8 +485,10 @@
       rects.push({ x: r.left - 4, y: r.top - 4, w: r.width + 8, h: r.height + 8 })
     }
     add(imgEl)
-    add(bubbleStack)
-    add(bubbleEl)
+    if (!bubbleCollapsed) {
+      add(bubbleStack)
+      add(bubbleEl)
+    }
     if (menuOpen) add(menuEl)
     if (picEl && picEl.style.display !== 'none') add(picEl)
     window.petBridge.setHitRects(rects)
@@ -522,8 +508,10 @@
     if (!interactive && petTipAnchor && !petTipTransient) hidePetTip()
     if (window.petBridge) window.petBridge.setClickThrough(!interactive)
   }
-  imgEl.addEventListener('load', reportHitRects)
-  window.addEventListener('resize', reportHitRects)
+  imgEl.addEventListener('load', fitBubble)
+  window.addEventListener('resize', refreshBubbleArea)
+  bubbleStack.addEventListener('transitionend', reportHitRects)
+  bubbleEl.addEventListener('transitionend', reportHitRects)
   window.addEventListener('mousemove', syncClickThrough, { passive: true })
   // Windows 进入穿透后 renderer 不再收到 mousemove，主进程的通知是唯一可靠出口。
   if (window.petBridge && window.petBridge.onClickThroughChanged) {
@@ -667,7 +655,7 @@
       // getInitialPosition() 返回 null，下次启动渲染层会拿旧存档 moveTo，
       // 重置就被悄悄撤销了（见文件末尾的 localStorage 兜底）。
       try { localStorage.removeItem('dsh-pet-window-pos') } catch (e) { /* storage unavailable */ }
-      if (window.petBridge && window.petBridge.resetPosition) window.petBridge.resetPosition().catch(function () {})
+      if (window.petBridge && window.petBridge.resetPosition) window.petBridge.resetPosition().then(refreshBubbleArea).catch(function () {})
       closeMenu()
     }, true))
     menuEl.appendChild(menuRow(snap?.desktopActive ? '桌面窗口已就绪' : '桌面窗口启动中', null, null))
@@ -707,7 +695,7 @@
       petBox.style.left = dx ? dx + 'px' : ''
       petBox.style.top = dy ? dy + 'px' : ''
     }
-    if (toastEl) toastEl.style.left = (200 + dx) + 'px'
+    refreshBubbleArea()
   }
   window.__rm2ApplyPetShift = applyPetShift
   function sideMenuPos(r, mw, mh, L, T, R, B) {
@@ -842,6 +830,7 @@
       apply(lastSnapshot)
     } else if (dragState && dragState.moved && !lockedNow) {
       persistWindowPos()
+      refreshBubbleArea()
     }
     dragState = null
     if (!menuOpen) setForceInteractive(false)
@@ -866,7 +855,6 @@
     // Windows 显示缩放 ≠ 100% 时与 Electron 坐标存在换算差，增量式移动
     // 会累积成 pet 相对鼠标的持续漂移；这里只负责通知主进程重新对齐。
     if (window.petBridge && window.petBridge.dragMove) window.petBridge.dragMove()
-    dragState = { x: e.screenX, y: e.screenY, moved: dragState.moved }
   })
   window.addEventListener('pointerup', function (e) {
     if (e.button !== undefined && e.button !== 0) return
@@ -894,12 +882,23 @@
     return __order.orderSessions(sessions, currentSessionId)
   }
   // --- 打开 DSH 失败时的气泡内提示 ---
-  // 单例节点首次调用时创建挂 body，重复触发只刷新文案与倒计时不叠加；
-  // 悬在气泡堆叠上方 8px，多卡堆叠增高时随 getBoundingClientRect 自动跟随。
   var toastEl = null
   var toastMsg = null
   var toastFadeTimer = 0
   var toastGoneTimer = 0
+  function placeToast() {
+    if (!toastEl || toastEl.style.display === 'none') return
+    var box = petBox.getBoundingClientRect()
+    var area = bubbleArea || { left: 0, top: 0, right: box.width, bottom: box.height }
+    var anchor = (currentBubblePage === 0 ? bubbleStack : bubbleEl).getBoundingClientRect()
+    toastEl.style.maxWidth = Math.max(1, area.right - area.left - 16) + 'px'
+    toastEl.style.left = (box.left + (area.left + area.right) / 2) + 'px'
+    var height = toastEl.offsetHeight
+    var minTop = box.top + area.top + 8
+    var maxTop = box.top + area.bottom - height - 8
+    var above = anchor.top - height - 8
+    toastEl.style.top = Math.max(minTop, Math.min(maxTop, above >= minTop ? above : anchor.bottom + 8)) + 'px'
+  }
   function showToast(message) {
     if (!toastEl) {
       toastEl = mk('div', '')
@@ -915,15 +914,12 @@
     if (toastFadeTimer) { window.clearTimeout(toastFadeTimer); toastFadeTimer = 0 }
     if (toastGoneTimer) { window.clearTimeout(toastGoneTimer); toastGoneTimer = 0 }
     toastMsg.textContent = message || '没有打开 DSH，请从宿主的登录入口打开网页。'
-    // bottom 相对视口：堆叠容器顶缘上方 8px
-    var sr = bubbleStack.getBoundingClientRect()
-    toastEl.style.bottom = (window.innerHeight - sr.top + 8) + 'px'
-    toastEl.style.left = (200 + (parseFloat(petBox && petBox.style.left) || 0)) + 'px'
+    toastEl.style.display = 'flex'
+    placeToast()
     // 隐藏/淡出中都需要重新入场：复位初始态并强制 reflow，保证过渡可靠触发；
     // 可见中重复触发则保持 .show 不闪动
     if (!toastEl.classList.contains('show')) {
       toastEl.classList.remove('hide')
-      toastEl.style.display = 'flex'
       void toastEl.offsetWidth
       toastEl.classList.add('show')
     }
@@ -1017,7 +1013,7 @@
     node.appendChild(header)
     node.appendChild(detail)
     node.appendChild(stackCount)
-    var el = { node: node, title: title, detail: detail, detailText: detailText, action: action, brandImg: brandImg, stackCount: stackCount, targetSessionId: sessionId, canApprove: false, completed: false, lastText: '', lastDetail: '', naturalHeaderWidth: 0, titleMood: '', titleChangedAt: 0, titleTimer: 0, pendingTitle: '', pendingMood: '' }
+    var el = { node: node, title: title, detail: detail, detailText: detailText, action: action, brandImg: brandImg, stackCount: stackCount, targetSessionId: sessionId, canApprove: false, completed: false, lastText: '', lastDetail: '', titleMood: '', titleChangedAt: 0, titleTimer: 0, pendingTitle: '', pendingMood: '' }
     var activate = function (event) {
       event.preventDefault()
       event.stopPropagation()
@@ -1072,8 +1068,7 @@
   var applyBubbleTitle = __bubbleTitle.applyBubbleTitle
   function reflowBubbleTitle() {
     if (lastSnapshot && currentBubblePage === 0 && bubbleStack.style.display !== 'none') {
-      updateBubbles(lastSnapshot)
-      reportHitRects()
+      fitBubble()
     }
   }
   function renderBubble(el, entry, index) {
@@ -1082,7 +1077,6 @@
     if (entry.backboard) {
       commitBubbleTitle(el, '', '')
       __bubbleTitle.applyBackboardChrome(el, entry, index)
-      if (petTipAnchor === el.node) refreshPetTip(el.node)
       return
     }
     if (!text && !detail) {
@@ -1118,7 +1112,6 @@
       completed: completed,
       attention: attention,
     })
-    if (petTipAnchor === el.node) refreshPetTip(el.node)
   }
   // ---- 空闲自动收起 / 单击展开（与网页端同构）----
   var bubbleIdleMs = 60000
@@ -1138,6 +1131,7 @@
       if (collapsed) node.classList.add('bubble-collapsed')
       else node.classList.remove('bubble-collapsed')
     }
+    reportHitRects()
   }
 
   function clearBubbleIdleTimer() {
@@ -1245,37 +1239,12 @@
     }
     var count = visibleEntries.length
     var seen = new Set()
-    var measuredWidth = 150
-    bubbleStack.style.width = 'fit-content'
     for (var i = 0; i < count; i++) {
       var entry = visibleEntries[i]
       seen.add(entry.sessionId)
       var stackedEl = ensureBubbleEl(entry.sessionId)
       if (stackedEl.node.parentNode !== bubbleStack) bubbleStack.appendChild(stackedEl.node)
       renderBubble(stackedEl, entry, i)
-      stackedEl.node.style.minWidth = '200px'
-      stackedEl.node.style.width = 'max-content'
-      stackedEl.node.style.maxWidth = 'none'
-      stackedEl.node.classList.remove('title-clipped')
-      var titleWidth = stackedEl.title.scrollWidth || stackedEl.title.offsetWidth || 0
-      var actionWidth = 40
-      var completionWidth = completionOf(entry) ? 29 : 0
-      stackedEl.naturalHeaderWidth = titleWidth + actionWidth + completionWidth
-      var detailW = stackedEl.detail.scrollWidth || stackedEl.detail.offsetWidth || 0
-      if (i === 0) measuredWidth = Math.max(stackedEl.naturalHeaderWidth, detailW)
-      stackedEl.node.style.maxWidth = ''
-      stackedEl.node.style.width = '100%'
-    }
-    // 按当前气泡 zoom 折算可用逻辑宽度，避免缩放后视觉宽度超出 400px 窗口被裁
-    var deckZoom = bubbleZoomFor(snapshot, imgEl.offsetHeight)
-    var deckWidth = bubbleRowWidth(measuredWidth, __bubbleTitle.availableWidthFor(window.innerWidth, deckZoom))
-    var deckWidthPx = deckWidth + 'px'
-    if (bubbleStack.style.width !== deckWidthPx) bubbleStack.style.width = deckWidthPx
-    for (var j = 0; j < count; j++) {
-      var renderEntry = visibleEntries[j]
-      var renderEl = bubbleEls.get(renderEntry.sessionId)
-      renderBubble(renderEl, renderEntry, j)
-      renderEl.node.classList.toggle('title-clipped', renderEl.naturalHeaderWidth > Math.max(0, deckWidth - 67))
     }
     for (var key of bubbleEls.keys()) {
       if (!seen.has(key)) {
@@ -1286,12 +1255,10 @@
         bubbleEls.delete(key)
       }
     }
-    if (bubbleDots && ordered[0] && bubbleEls.get(ordered[0].sessionId)) {
-      var topNode = bubbleEls.get(ordered[0].sessionId).node
-      if (bubbleDots.parentNode !== topNode) topNode.appendChild(bubbleDots)
-    }
+    frontCard = topEntry && bubbleEls.get(topEntry.sessionId).node
+    __bubbleTitle.setStackEdge(bubbleStack, bubbleEls.get(BUBBLE_BACKBOARD_ID)?.node)
+    if (frontCard && bubbleDots.parentNode !== frontCard) frontCard.appendChild(bubbleDots)
     bubbleStack.style.display = snapshot.bubble !== false && count > 0 ? 'flex' : 'none'
-    if (count === 0) bubbleStack.style.width = ''
     syncBubbleIdle(snapshot, snapshot.bubble !== false && count > 0)
   }
 
@@ -1331,30 +1298,46 @@
     }, VISUAL_COMMIT_MS)
   }
 
-  /**
-   * 气泡 zoom：与桌宠同一份「本地未确认值」，再按窗口高度收紧。
-   * 卡片高度固定 91 逻辑像素，宠物放大后必须仍能放进 520 高的窗口，否则气泡
-   * 顶部会被窗口裁掉；宽度由 bubbleRowWidth 的 availableWidth 另行限幅。
-   */
-  function bubbleZoomFor(snapshot, petHeight) {
-    var scale = resolveVisual('scale', snapshot.scale || 1)
-    var zoom = __tip.bubbleZoomOf(Object.assign({}, snapshot, { scale: scale }))
-    var viewH = window.innerHeight || 0
-    if (viewH > 0 && petHeight > 0) {
-      // 16=气泡区 margin-bottom；卡片自身 13px margin 随 zoom 缩放，按 91+13=104 折算
-      var avail = viewH - petHeight - 16
-      if (avail > 0) zoom = Math.min(zoom, Math.max(0.3, avail / 104))
+  function refreshBubbleArea() {
+    var request = ++areaRequest
+    fitBubble()
+    if (!window.petBridge || !window.petBridge.getWorkArea) return
+    window.petBridge.getWorkArea().then(function (area) {
+      if (request !== areaRequest || !area) return
+      var box = petBox.getBoundingClientRect()
+      bubbleArea = {
+        left: Math.max(0, area.left - box.left), right: Math.min(box.width, area.right - box.left),
+        top: Math.max(0, area.top - box.top), bottom: Math.min(box.height, area.bottom - box.top),
+      }
+      fitBubble()
+    }).catch(function () {
+      if (request === areaRequest) { bubbleArea = null; fitBubble() }
+    })
+  }
+
+  function fitBubble() {
+    var container = currentBubblePage === 0 ? bubbleStack : bubbleEl
+    var card = container === bubbleEl ? bubbleEl : frontCard
+    if (lastSnapshot && card && container.style.display !== 'none') {
+      var box = petBox.getBoundingClientRect()
+      var pet = imgEl.getBoundingClientRect()
+      var area = bubbleArea || { left: 0, top: 0, right: box.width, bottom: box.height }
+      var scale = resolveVisual('scale', lastSnapshot.scale || 1)
+      var zoom = __tip.bubbleZoomOf(Object.assign({}, lastSnapshot, { scale: scale }))
+      bubbleLayout.fit(container, card, lastSnapshot, zoom, {
+        left: pet.left - box.left, top: pet.top - box.top, width: pet.width, bottom: pet.top + pet.height - box.top,
+      }, area)
+      if (petTipAnchor) refreshPetTip(petTipAnchor)
+    } else {
+      bubbleLayout.reset()
     }
-    return zoom
+    placeToast()
+    reportHitRects()
   }
 
   function applyTransform(mood, snapshot) {
     var scale = resolveVisual('scale', snapshot.scale || 1)
     imgEl.style.width = Math.round(180 * scale) + 'px'
-    // 气泡缩放口径与网页端共用 pet-tip.cjs 的 bubbleZoomOf（同步/固定两模式）
-    var bubbleZoom = bubbleZoomFor(snapshot, imgEl.offsetHeight)
-    bubbleEl.style.zoom = String(bubbleZoom)
-    bubbleStack.style.zoom = String(bubbleZoom)
     imgEl.style.transform = snapshot.mirror === true ? 'scaleX(-1)' : ''
   }
 
@@ -1418,6 +1401,7 @@
     // 的宠物列表开关）：隐藏宠物与气泡，并清掉主进程残留的命中矩形与菜单——
     // 否则透明窗会在原区域继续拦截桌面点击（菜单开着时还会卡死 forceInteractive）
     if (snapshot.enabled === false || snapshot.hidden === true || snapshot.petId == null) {
+      bubbleLayout.reset()
       imgEl.style.display = 'none'
       bubbleEl.style.display = 'none'
       bubbleStack.style.display = 'none'
@@ -1479,9 +1463,9 @@
       if (bubbleDots.parentNode !== bubbleEl) bubbleEl.appendChild(bubbleDots)
       bubbleEl.classList.add('rm2-bubble-balance')
       show = show && !!balanceFrame && balanceFrame.kind === 'balance'
-      bubbleEl.style.display = (show || bothOn) ? 'block' : 'none'
+      bubbleEl.style.display = usageOn ? 'flex' : 'none'
       // 用量页可见时同样参与空闲收起（与状态牌叠共用收起源）
-      syncBubbleIdle(snapshot, snapshot.showBubble !== false && (show || bothOn))
+      syncBubbleIdle(snapshot, usageOn)
       if (show) {
         titleEl.textContent = (balanceFrame.label || 'DeepSeek 余额') + '  ' + (balanceFrame.amount || '--')
         titleEl.style.color = ''
@@ -1492,12 +1476,6 @@
         var balanceColor = String(balanceFrame.color || '')
         periodEl.style.color = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(balanceColor) ? balanceColor : '#888'
         detailEl.appendChild(periodEl)
-        var titleText = (balanceFrame.label || 'DeepSeek 余额') + '  ' + (balanceFrame.amount || '--')
-        var detailText = (balanceFrame.detail || '') + ' · ' + (balanceFrame.period || '')
-        var maxTextW = Math.max(measureTextW(titleEl, titleText), measureTextW(detailEl, detailText))
-        // 与状态牌叠同一口径：本地未确认的 scale + 按窗口高度收紧
-        var balanceZoom = bubbleZoomFor(snapshot, imgEl.offsetHeight)
-        bubbleEl.style.width = bubbleRowWidth(maxTextW, __bubbleTitle.availableWidthFor(window.innerWidth, balanceZoom)) + 'px'
       } else {
         titleEl.textContent = '余额加载中…'
         detailEl.textContent = ''
@@ -1512,7 +1490,7 @@
     applyTransform(mood, snapshot)
     imgEl.style.opacity = String(resolveVisual('opacity', snapshot.opacity ?? 1))
     schedulePulseFallback(snapshot)
-    reportHitRects()
+    fitBubble()
     if (imgEl.complete && imgEl.naturalWidth > 0) reportViewReady()
   }
 
@@ -1533,6 +1511,7 @@
       .catch(function () {})
   }
   setInterval(poll, 5000)
+  refreshBubbleArea()
   poll()
 
   // pulse 到期后 +60ms 定向刷新（与网页端一致）：等待/完成等闪现态准时回落，
@@ -1717,6 +1696,7 @@
       var saved = JSON.parse(localStorage.getItem('dsh-pet-window-pos') || 'null')
       if (saved && typeof saved.x === 'number' && typeof saved.y === 'number') {
         window.moveTo(saved.x, saved.y)
+        refreshBubbleArea()
       }
     } catch (e) { /* storage unavailable */ }
   })

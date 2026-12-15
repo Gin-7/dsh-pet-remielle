@@ -12,56 +12,110 @@
 
   // 气泡首行：同贴纸最多每 2s 换一次（0.3.1 锁定，避免 think/干活逐 chunk 翻文案）。
   var BUBBLE_TITLE_MS = 2000
-  // 气泡框最小宽度：把标题在常见长度内的宽度变化"吸收"掉，避免方框频繁抖动。
-  var BUBBLE_MIN_W = 277
-  // 牌叠第二层（假背板）上移量：卡片高 91px（CSS 里写死）− 80px = 露出 11px；
-  // 同步缩放模式下 stack 的 zoom = 角色大小，故 75% 档位露出约 8px。
-  var STACK_LIFT_PX = 80
+  var STACK_EDGE = 11
+  var SIDE_GAP = 12
+  var PET_GAP = 16
+  var MIN_CARD_WIDTH = 150
   var PLAN_MARKER = '计划待审'
 
-  // 隐藏测量节点：复制真实渲染字体来精确测量文字宽度，避免 max-content 撑宽。
-  // 模块级懒创建，mountPet 可多次挂载也不会重复往 body 追加节点。
-  var __petMeasureEl = null
-  function ensureMeasureEl() {
-    if (!__petMeasureEl) {
-      __petMeasureEl = document.createElement('span')
-      __petMeasureEl.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;white-space:nowrap;'
+  var layoutDefaults = Object.freeze({
+    bubbleAutoWidth: true, bubbleMaxWidth: 440, bubbleFixedWidth: 300,
+    bubbleAutoHeight: true, bubblePaddingY: 10, bubbleFixedHeight: 91,
+  })
+
+  function layoutConfig(config) {
+    function pixels(key, min, max) {
+      var value = config[key]
+      return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : layoutDefaults[key]
     }
-    // 挂载与创建分开判断。旧实现是在 !__petMeasureEl 时无条件 append，body 缺失
-    // 会响亮抛错；改成 `if (document.body)` 之后这次跳过变成永久的——元素已被
-    // 缓存、下次不再重试挂载，measureTextW 的 offsetWidth 恒为 0，所有卡片宽度
-    // 静默塌到 BUBBLE_MIN_W 且无任何报错。改成按 parentNode 补挂载：body 缺失
-    // 时仍不抛错，但 body 一出现就会挂上。用 parentNode 而非 isConnected，
-    // 是因为测试用的 DOM stub 没有 isConnected。
-    if (document.body && __petMeasureEl.parentNode !== document.body) document.body.appendChild(__petMeasureEl)
-    return __petMeasureEl
+    return {
+      bubbleAutoWidth: config.bubbleAutoWidth !== false,
+      bubbleMaxWidth: pixels('bubbleMaxWidth', 200, 600),
+      bubbleFixedWidth: pixels('bubbleFixedWidth', 200, 600),
+      bubbleAutoHeight: config.bubbleAutoHeight !== false,
+      bubblePaddingY: pixels('bubblePaddingY', 4, 24),
+      bubbleFixedHeight: pixels('bubbleFixedHeight', 50, 150),
+    }
   }
 
-  function measureTextW(srcEl, text) {
-    var el = ensureMeasureEl()
-    if (window.getComputedStyle && srcEl) {
-      var cs = window.getComputedStyle(srcEl)
-      el.style.fontFamily = cs.fontFamily
-      el.style.fontSize = cs.fontSize
-      el.style.fontWeight = cs.fontWeight
-      el.style.letterSpacing = cs.letterSpacing
+  function bubbleBounds(pet, area, height, zoom) {
+    var roomWidth = Math.max(1, area.right - area.left)
+    var roomHeight = Math.max(1, area.bottom - area.top)
+    var above = pet.top - area.top
+    var below = area.bottom - pet.bottom
+    var placeBelow = above < (height + PET_GAP) * zoom && below > above
+    var room = Math.min(roomHeight, placeBelow ? below : above)
+    var scale = Math.min(zoom, roomWidth / (MIN_CARD_WIDTH + 2 * SIDE_GAP),
+      roomHeight / Math.max(1, height), Math.max(0.3, room / (height + PET_GAP)))
+    return {
+      zoom: scale,
+      maxWidth: Math.floor(roomWidth / scale - 2 * SIDE_GAP),
+      below: placeBelow,
     }
-    el.textContent = text || ''
-    return el.offsetWidth || 0
   }
 
-  // 两种方框（堆叠对话卡 / 余额气泡）共用同一宽度规则：取"最宽一行" + 内边距，
-  // 下限 BUBBLE_MIN_W、上限 min(440, 视口-24)。返回含内边距的总宽。
-  // availableWidth 由调用方按当前气泡 zoom 折算（视口宽 / zoom），保证缩放后
-  // 气泡的**视觉**宽度仍在视口内——桌面悬浮窗内容固定 400×520，宠物放到 200%
-  // 时气泡 zoom=2，只按逻辑宽度限幅会让 376px 的卡变成 752px 直接被窗口裁掉。
-  function bubbleRowWidth(textW, availableWidth) {
-    var win = typeof window !== 'undefined' ? window : null
-    var vw = Math.max(150, ((win && win.innerWidth) || 1280) - 24)
-    var limit = typeof availableWidth === 'number' && isFinite(availableWidth) && availableWidth > 0
-      ? Math.min(vw, availableWidth)
-      : vw
-    return Math.min(440, limit, Math.max(BUBBLE_MIN_W, textW + 67))
+  function createBubbleLayout(clock, reflow) {
+    var timer = 0
+    var previousCard = null
+    var previousWidth = 0
+    var previousZoom = 0
+    function reset() {
+      if (timer) clock.clearTimeout(timer)
+      timer = 0
+      previousCard = null
+      previousWidth = 0
+    }
+    function fit(container, card, snapshot, zoom, pet, area) {
+      var options = layoutConfig(snapshot)
+      card.style.paddingBlock = (options.bubbleAutoHeight ? options.bubblePaddingY : 4) + 'px'
+      card.style.minHeight = options.bubbleAutoHeight ? '0px' : options.bubbleFixedHeight + 'px'
+      if (container !== card) card.style.width = '100%'
+      container.style.zoom = String(zoom)
+      var height = container.offsetHeight || 0
+      var bounds = bubbleBounds(pet, area, height, zoom)
+      var scale = bounds.zoom
+      if (scale !== zoom) {
+        container.style.zoom = String(scale)
+        height = container.offsetHeight || 0
+      }
+      var width = Math.min(bounds.maxWidth, options.bubbleFixedWidth)
+      if (options.bubbleAutoWidth) {
+        var limit = Math.min(bounds.maxWidth, options.bubbleMaxWidth)
+        container.style.width = 'max-content'
+        container.style.minWidth = MIN_CARD_WIDTH + 'px'
+        container.style.maxWidth = limit + 'px'
+        width = container.offsetWidth
+        if (previousCard === card && scale === previousZoom && width < previousWidth && previousWidth <= limit) {
+          width = previousWidth
+          container.style.minWidth = width + 'px'
+          if (!timer) timer = clock.setTimeout(function () { reset(); reflow() }, 250)
+        } else {
+          reset()
+        }
+        previousCard = card
+        previousWidth = width
+        previousZoom = scale
+      } else {
+        reset()
+        container.style.minWidth = ''
+        container.style.maxWidth = ''
+        container.style.width = width + 'px'
+      }
+      var center = pet.left + pet.width / 2
+      var inset = (width / 2 + SIDE_GAP) * scale
+      var allowedCenter = Math.max(area.left + inset, Math.min(center, area.right - inset))
+      var top = bounds.below ? pet.bottom + PET_GAP * scale : pet.top - (height + PET_GAP) * scale
+      var maxTop = area.bottom - Math.ceil((height + 0.5) * scale)
+      container.style.left = (allowedCenter / scale - width / 2) + 'px'
+      container.style.top = (Math.max(area.top, Math.min(top, maxTop)) / scale) + 'px'
+      container.style.transformOrigin = bounds.below ? '50% 0%' : '50% 100%'
+    }
+    return { fit: fit, reset: reset }
+  }
+
+  function setStackEdge(stack, board) {
+    stack.style.paddingBottom = board ? STACK_EDGE + 'px' : '0px'
+    if (board) board.style.top = STACK_EDGE + 'px'
   }
 
   function clearBubbleTitleTimer(el) {
@@ -195,7 +249,6 @@
     return '点一下跳过去看热闹吧~'
   }
 
-  // 假背板：固定高度空方框，仅展示 +N；点击由 activate 动态解析第二层。
   function applyBackboardChrome(el, entry, index) {
     el.detail.style.display = 'none'
     el.action.style.display = 'none'
@@ -207,7 +260,6 @@
     el.node.dataset.rm2Tip = entry.backboardTip || ''
     el.node.style.zIndex = String(100 - index)
     el.node.style.order = String(index)
-    el.node.style.marginTop = '-' + STACK_LIFT_PX + 'px'
     el.node.style.width = '100%'
     el.node.style.opacity = String(Math.max(0.46, 0.82 - index * 0.1))
     el.node.style.display = 'block'
@@ -234,24 +286,14 @@
       el.action.appendChild(el.brandImg)
       el.action.setAttribute('aria-label', '蕾米埃尔桌宠')
     }
-    // Deck layout: the front card is readable and background cards expose
-    // only a shallow lower edge. Visual order is driven by the flex `order`
-    // property (not DOM order), so cards keep their correct stacking even
-    // when a session moves between the front and the backboard slot.
     el.node.style.zIndex = String(100 - index)
     el.node.style.order = String(index)
-    el.node.style.marginTop = index === 0 ? '0px' : '-' + STACK_LIFT_PX + 'px'
-    // All cards share one width: the widest visible card determines the deck,
-    // so a short front card never floats above a much wider lower card.
-    el.node.style.width = '100%'
     el.node.style.opacity = index === 0 ? '1' : String(Math.max(0.46, 0.82 - index * 0.1))
-    el.node.style.display = 'block'
+    el.node.style.display = 'flex'
   }
 
-  // ---- 空闲收起 / 气泡宽度的共享口径（两端同构，避免各复制一份魔法数）----
   // normalizeIdleSec: 0 或 120 = 常驻（统一归 0）；5–115 = 秒数；非法值回落 60。
   // idleMsOf: 0 → 0（不收起），否则毫秒数。
-  // availableWidthFor: 视口宽 / 气泡 zoom 折算后的逻辑可用宽（下限 150）。
   // bubbleNeedsEye: 快照里是否有需要用户看的活动（工作中/审批/提问/计划待审/完成）。
   var IDLE_DEFAULT_SEC = 60
   var IDLE_MAX_SEC = 120
@@ -264,11 +306,6 @@
   function idleMsOf(sec) {
     var n = normalizeIdleSec(sec)
     return n > 0 ? n * 1000 : 0
-  }
-  function availableWidthFor(innerWidth, zoom) {
-    var w = Number(innerWidth) > 0 ? Number(innerWidth) : 1280
-    var z = Number(zoom) > 0 ? Number(zoom) : 1
-    return Math.max(150, w / z - 24)
   }
   function bubbleNeedsEye(snapshot) {
     if (!snapshot) return false
@@ -285,14 +322,12 @@
 
   global.__rm2BubbleTitle = {
     BUBBLE_TITLE_MS: BUBBLE_TITLE_MS,
-    BUBBLE_MIN_W: BUBBLE_MIN_W,
-    STACK_LIFT_PX: STACK_LIFT_PX,
-    ensureMeasureEl: ensureMeasureEl,
-    measureTextW: measureTextW,
-    bubbleRowWidth: bubbleRowWidth,
+    layoutDefaults: layoutDefaults,
+    layoutConfig: layoutConfig,
+    createBubbleLayout: createBubbleLayout,
+    setStackEdge: setStackEdge,
     normalizeIdleSec: normalizeIdleSec,
     idleMsOf: idleMsOf,
-    availableWidthFor: availableWidthFor,
     bubbleNeedsEye: bubbleNeedsEye,
     clearBubbleTitleTimer: clearBubbleTitleTimer,
     commitBubbleTitle: commitBubbleTitle,

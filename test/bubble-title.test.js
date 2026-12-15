@@ -39,18 +39,48 @@ test('rapid title changes trigger one layout with the latest text at the throttl
   assert.deepEqual(layouts, ['最新进度'])
 })
 
-test('measurement recovers after a late document body and respects zoomed viewport limits', (context) => {
-  const previous = globalThis.document
-  context.after(() => { globalThis.document = previous })
-  globalThis.document = { createElement: () => ({ style: {}, parentNode: null }) }
-  const node = card.ensureMeasureEl()
-  assert.equal(node.parentNode, null)
-  const body = { appendChild: context.mock.fn(element => { element.parentNode = body }) }
-  document.body = body
-  assert.equal(card.ensureMeasureEl(), node)
-  assert.equal(card.ensureMeasureEl().parentNode, body)
-  assert.equal(body.appendChild.mock.callCount(), 1)
-  assert.equal(card.bubbleRowWidth(10), 277)
-  assert.equal(card.bubbleRowWidth(3000), 440)
-  assert.equal(card.bubbleRowWidth(3000, card.availableWidthFor(400, 2)), 176)
+test('气泡增长即时、收窄延迟，固定尺寸和贴边缩放服从可见区域', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const deck = { style: {}, offsetHeight: 87, offsetWidth: 157 }
+  const front = { style: {} }
+  const area = { left: 0, top: 0, right: 800, bottom: 520 }
+  const pet = { left: 600, top: 340, width: 180, bottom: 520 }
+  const fit = (config = {}, zoom = 1) => layout.fit(deck, front, config, zoom, pet, area)
+  const layout = card.createBubbleLayout(globalThis, fit)
+  fit()
+  assert.equal(deck.style.width, 'max-content')
+  assert.equal(deck.style.minWidth, '150px')
+  assert.equal(deck.style.left, '611.5px')
+  deck.offsetWidth = 440
+  fit()
+  assert.equal(deck.style.maxWidth, '440px')
+  assert.equal(deck.style.left, '348px')
+  deck.offsetWidth = 240
+  fit()
+  context.mock.timers.tick(249)
+  assert.equal(deck.style.minWidth, '440px')
+  context.mock.timers.tick(1)
+  assert.equal(deck.style.minWidth, '150px')
+  assert.equal(deck.style.left, '548px')
+  fit({ bubbleAutoHeight: false, bubbleFixedHeight: 110, bubbleAutoWidth: false, bubbleFixedWidth: 390 })
+  assert.equal(front.style.minHeight, '110px')
+  assert.equal(deck.style.width, '390px')
+  assert.equal(deck.style.maxWidth, '')
+  deck.offsetWidth = 157
+  fit()
+  assert.equal(deck.style.minWidth, '150px')
+  assert.equal(deck.style.left, '611.5px')
+  area.right = 400
+  pet.left = 110
+  deck.offsetWidth = 176
+  fit({ bubblePaddingY: 12 }, 2)
+  assert.equal(front.style.paddingBlock, '12px')
+  assert.equal(front.style.minHeight, '0px')
+  assert.equal(deck.style.maxWidth, '176px')
+  assert.equal(deck.style.left, '12px')
+  pet.top = 0
+  pet.bottom = 180
+  fit()
+  assert.equal(deck.style.top, '196px')
+  assert.deepEqual(card.layoutConfig({ bubblePaddingY: NaN, bubbleFixedWidth: null }), card.layoutDefaults)
 })

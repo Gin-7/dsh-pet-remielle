@@ -195,6 +195,12 @@ All other appearance/behavior options (size, opacity, mirror, lock, bubble, usag
 
 ## Settings and plugin detail page
 
+Under **Pet Management → Appearance**, choose automatic or fixed sizing independently for width and height. The same settings apply to status, idle and balance bubbles on the web and desktop.
+
+- Automatic width starts at 150 px and grows with the content up to 440 px by default. Adjust the maximum width from 200 to 600 px. Top and bottom padding default to 10 px each and can range from 4 to 24 px.
+- Fixed width ranges from 200 to 600 px and fixed height from 50 to 150 px, measured before scaling. Bubbles narrow to fit the available space and grow taller when needed. Long titles and details each stay on one line.
+- Resetting bubble dimensions preserves the pet size and bubble zoom.
+
 Pet registry as its own tab, alongside **Appearance / Pets / Behavior / Desktop Float / About** (five tabs). Current DSH provides both **Settings → Pet Management** and **Plugins → Remielle Desktop Pet**, using the same component and configuration endpoints. After saving in either entry, reopening the other reads the same configuration. Older DSH versions without the plugin-manager configuration slot continue to use **Settings → Pet Management**.
 
 - Enable/disable pets, set as current, rename, add new pets; pets with a missing directory or incomplete stickers show the reason on the card (the enable switch is disabled alongside).

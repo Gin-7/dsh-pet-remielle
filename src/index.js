@@ -48,7 +48,7 @@ import { localHostOk } from './local-access.js'
 import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.js'
 
 const { compareSessions } = createRequire(import.meta.url)('./session-order.cjs')
-const { unreadCopy } = createRequire(import.meta.url)('./bubble-title.cjs')
+const { layoutConfig, layoutDefaults, unreadCopy } = createRequire(import.meta.url)('./bubble-title.cjs')
 const { DESKTOP_ORIGIN, OPEN_WEB_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
 const {
   isProcessAlive: isPetWindowPidAlive,
@@ -100,6 +100,12 @@ export const Config = Schema.object({
   bubbleScaleSync: Schema.boolean().default(true).description('消息气泡随桌宠同步缩放（关闭后气泡使用固定大小）').volatile(),
   bubbleScaleRatio: Schema.number().min(0.5).max(2).step(0.05).default(1).description('气泡相对桌宠的大小（同步缩放时生效，1 = 与桌宠等比）').volatile(),
   bubbleFixedSize: Schema.number().min(0.5).max(2).step(0.05).default(1).description('气泡固定大小（不随桌宠同步缩放时生效，1 = 基准大小）').volatile(),
+  bubbleAutoWidth: Schema.boolean().default(layoutDefaults.bubbleAutoWidth).description('气泡宽度随内容调整').volatile(),
+  bubbleMaxWidth: Schema.number().min(200).max(600).step(10).default(layoutDefaults.bubbleMaxWidth).description('自适应气泡最大宽度（px）').volatile(),
+  bubbleFixedWidth: Schema.number().min(200).max(600).step(10).default(layoutDefaults.bubbleFixedWidth).description('气泡固定宽度（px）').volatile(),
+  bubbleAutoHeight: Schema.boolean().default(layoutDefaults.bubbleAutoHeight).description('气泡高度随内容调整').volatile(),
+  bubblePaddingY: Schema.number().min(4).max(24).step(1).default(layoutDefaults.bubblePaddingY).description('自适应气泡上下留白（px）').volatile(),
+  bubbleFixedHeight: Schema.number().min(50).max(150).step(1).default(layoutDefaults.bubbleFixedHeight).description('气泡固定高度（px），内容放不下时自动增高').volatile(),
   bubbleIdleSec: Schema.number().min(0).max(120).step(5).default(60).description('气泡空闲多少秒后自动收起（0 或 120 = 常驻永不收起；5–115 秒）').volatile(),
   opacity: Schema.number().min(0.3).max(1).step(0.05).default(1).role('slider').description('透明度').volatile(),
   locked: Schema.boolean().default(false).description('锁定位置（禁止拖动）').volatile(),
@@ -133,6 +139,7 @@ export const defaults = Object.freeze({
   bubbleScaleSync: true,
   bubbleScaleRatio: 1,
   bubbleFixedSize: 1,
+  ...layoutDefaults,
   bubbleIdleSec: 60,
   opacity: 1,
   locked: false,
@@ -167,6 +174,7 @@ export function publicConfig(config = {}) {
     bubbleScaleSync: config.bubbleScaleSync ?? defaults.bubbleScaleSync,
     bubbleScaleRatio: config.bubbleScaleRatio ?? defaults.bubbleScaleRatio,
     bubbleFixedSize: config.bubbleFixedSize ?? defaults.bubbleFixedSize,
+    ...layoutConfig(config),
     bubbleIdleSec: config.bubbleIdleSec ?? defaults.bubbleIdleSec,
     opacity: config.opacity ?? defaults.opacity,
     locked: config.locked ?? defaults.locked,
@@ -297,6 +305,7 @@ async function readJsonBody(req) {
  */
 export const CONFIG_PATCH_FIELDS = Object.freeze([
   'enabled', 'scale', 'mirror', 'bubbleScaleSync', 'bubbleScaleRatio', 'bubbleFixedSize',
+  ...Object.keys(layoutDefaults),
   'opacity', 'locked', 'paused', 'hidden', 'includeSubagents', 'showBubble', 'showBubbleStatus',
   'showBubbleUsage', 'usageMode', 'platformToken', 'bubbleIdleSec', 'desktopMode', 'posX', 'posY',
   'posRelX', 'posRelY', 'posAnchorX', 'posGapX', 'posAnchorY', 'posGapY', 'desktopX', 'desktopY',
@@ -894,6 +903,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       bubbleScaleSync: config.bubbleScaleSync !== false,
       bubbleScaleRatio: config.bubbleScaleRatio,
       bubbleFixedSize: config.bubbleFixedSize,
+      ...layoutConfig(config),
       opacity: config.opacity,
       locked: config.locked === true,
       bubble: config.showBubble !== false,

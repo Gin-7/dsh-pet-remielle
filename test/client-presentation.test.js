@@ -26,11 +26,14 @@ test('同贴纸的流式标题延迟更新，切换状态立即显示，审批�
   const approval = { sessionId: 'task', state: 'WAITING', phase: 'approval', approval: true, approvalId: 'one', mood: '05' }
   show({ ...approval, message: '等待确认', detail: `  • ${detail}` })
   assert.equal(title.textContent, '等待确认')
-  assert.doesNotMatch(card.className, /\btitle-clipped\b/)
+  assert.equal(card.parentNode.style.width, 'max-content')
+  assert.equal(card.parentNode.style.maxWidth, '440px')
   assert.equal(card.dataset.rm2Tip, `· ${detail}`)
   assert.equal(card.title, '')
   show({ ...approval, message: detail, detail: '审批阶段' })
-  assert.match(card.className, /\btitle-clipped\b/)
+  assert.equal(card.parentNode.style.maxWidth, '440px')
+  assert.equal(title.textContent, detail)
+  assert.equal(card.children[0].children.at(-1).textContent, '✓')
 })
 
 test('悬停提示刷新时不续期，失焦、外部点击、漏发移出事件或卡片撤下都能收起', (context) => {
