@@ -69,6 +69,22 @@ test('桌面气泡按当前卡片分派点击，待机复用网页，只有审�
   assert.equal(opened(), 1)
   const entry = { sessionId: 'work', state: 'WAITING', message: '确认操作', approval: true, approvalId: 'request' }
   const plan = { sessionId: 'plan', state: 'WAITING', planReview: true, message: '确认计划' }
+  view.apply({ petId: 'pet', sessions: [plan], locked: true })
+  const press = () => view.imgEl.onpointerdown({ button: 0, screenX: 10, screenY: 10 })
+  press()
+  view.endPetDrag(true)
+  press()
+  view.dragState.moved = true
+  view.endPetDrag()
+  press()
+  view.endPetDrag()
+  view.playDraw()
+  context.mock.timers.tick(600)
+  assert.deepEqual(posts, [])
+  press()
+  view.endPetDrag()
+  context.mock.timers.tick(600)
+  assert.deepEqual(posts.pop(), [root + '/session/open', { sessionId: 'plan', petClick: true, approve: false, completed: false }])
   view.apply({ petId: 'pet', sessions: [plan, entry] })
   const card = view.bubbleEls.get('work')
   assert.equal(card.action.textContent, '✓')

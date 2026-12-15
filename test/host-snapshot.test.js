@@ -15,7 +15,7 @@ test('local config accepts a credential change but neither responses nor snapsho
   const handler = createConfigHandler({ get: () => config, update: patch => Object.assign(config, patch) })
   const read = await invoke(handler)
   const sizing = { bubbleAutoWidth: false, bubbleMaxWidth: 510, bubbleFixedWidth: 220, bubbleAutoHeight: false, bubblePaddingY: 12, bubbleFixedHeight: 120 }
-  const write = await invoke(handler, 'PATCH', { platformToken: 'replacement-value', ...sizing })
+  const write = await invoke(handler, 'PATCH', { platformToken: 'replacement-value', openRequestOnClick: false, ...sizing })
   assert.equal(read.status, 200)
   assert.equal(write.status, 200)
   assert.equal(config.platformToken, 'replacement-value')
@@ -26,6 +26,9 @@ test('local config accepts a credential change but neither responses nor snapsho
   assert.equal(state.petId, undefined)
   assert.equal(state.bubble, false)
   assert.equal(state.showBubble, false)
+  assert.equal(read.body.openRequestOnClick, true)
+  assert.equal(write.body.openRequestOnClick, false)
+  assert.equal(state.openRequestOnClick, false)
   for (const [key, value] of Object.entries(sizing)) {
     assert.equal(write.body[key], value)
     assert.equal(state[key], value)

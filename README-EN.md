@@ -158,7 +158,8 @@ On Windows, if Electron exits with `0x80000003` before the window is ready, Remi
 
 ## Usage
 
-- **Single-click pet**: cycle through random sticker moods.
+- **Single-click the pet** to open the top pending approval, plan review, question or computer-use request. This works in both views and leaves the decision to you. A collapsed bubble expands first. With no request pending, the pet changes moods. You can disable click navigation in Behavior.
+- On DSH Desktop, clicking the floating pet with a request pending asks the system to bring the main window forward via `dsh://open`. On DSH Web, the connected page switches sessions. You may still need to bring the browser to the foreground. When no page is connected, the pet tries to open DSH in your browser.
 - **Double-click pet**: enter drawing animation; after completion a artwork pops up (screen top-right) and fades out.
 - **Right-click pet**: the **same menu** in-page and in the desktop window (same width and order, sliders aligned) — character size / opacity / mirror / lock position / pause animation / show bubble / drawing / reset position / desktop float mode. "Reset position" clears both the in-page and the desktop-window position at once; "Pause animation" freezes on the **currently displayed frame** (not the first frame) — exact on secure contexts (`127.0.0.1` / `localhost` / https), falls back to the first frame over plain-HTTP LAN addresses; resuming replays the GIF from frame 0 (an inherent consequence of re-assigning `src` — `<img>` cannot seek to a given frame).
 - **Full settings (Settings → Pet Management / plugin detail page)**: enable / hide pet, pet management, respond to sub-agents, usage mode and platform token, bubble sub-toggles and bubble-scaling details — these are either low-frequency or would remove their own entry point (hide pet), so they stay out of the right-click menu.
@@ -204,7 +205,7 @@ Under **Pet Management → Appearance**, choose automatic or fixed sizing indepe
 Pet registry as its own tab, alongside **Appearance / Pets / Behavior / Desktop Float / About** (five tabs). Current DSH provides both **Settings → Pet Management** and **Plugins → Remielle Desktop Pet**, using the same component and configuration endpoints. After saving in either entry, reopening the other reads the same configuration. Older DSH versions without the plugin-manager configuration slot continue to use **Settings → Pet Management**.
 
 - Enable/disable pets, set as current, rename, add new pets; pets with a missing directory or incomplete stickers show the reason on the card (the enable switch is disabled alongside).
-- Behavior page: enable / lock / pause / hide / respond to sub-agents / show bubble / **usage mode**.
+- Behavior settings include enable, lock, click to open pending requests, pause, hide, respond to sub-agents, show bubble and **usage mode**.
 - "Update": shows current version, check for updates, one-click update, upgrade guide.
 - "Feedback": shows pet version, submit bug reports / feature requests.
 

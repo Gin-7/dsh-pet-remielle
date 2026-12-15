@@ -41,6 +41,36 @@
   function askOf(entry) {
     return entry.ask === true
   }
+  function requestSessionOf(entry) {
+    if (entry?.state !== 'WAITING' || !(approvalOf(entry) || planReviewOf(entry) || askOf(entry))) return null
+    return targetSessionOf(entry) || null
+  }
+  function createRequestClick(timers, open) {
+    var target = null
+    var timer = null
+    function cancel() {
+      if (timer !== null) timers.clearTimeout(timer)
+      timer = null
+    }
+    function update(snapshot, top, currentSessionId) {
+      if (!top && Array.isArray(snapshot.sessions)) {
+        top = orderSessions(snapshot.sessions.filter(requestSessionOf), currentSessionId)[0]
+      }
+      var next = snapshot.openRequestOnClick === false ? null : requestSessionOf(top)
+      if (next !== target) cancel()
+      target = next
+    }
+    function click() {
+      if (!target) return false
+      cancel()
+      timer = timers.setTimeout(function () {
+        timer = null
+        open(target)
+      }, 500)
+      return true
+    }
+    return { update: update, click: click, cancel: cancel }
+  }
   function tierOf(entry) {
     if (approvalOf(entry)) return 6
     if (planReviewOf(entry)) return 5
@@ -100,6 +130,8 @@
     targetSessionOf: targetSessionOf,
     approvalOf: approvalOf,
     planReviewOf: planReviewOf,
+    requestSessionOf: requestSessionOf,
+    createRequestClick: createRequestClick,
     orderSessions: orderSessions,
     compareSessions: compareSessions,
   }

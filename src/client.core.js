@@ -1188,6 +1188,9 @@ function PetsSection(props) {
         React.createElement(Switch, { checked: v.locked === true, disabled: !config, onChange: function (val) { write('locked', val) } }),
       ),
     ),
+    React.createElement(Field, { label: '单击桌宠跳转待处理会话', hint: '有审批、计划审核或提问时打开最上方的会话，仍需手动确认。' },
+      React.createElement(Switch, { checked: v.openRequestOnClick !== false, disabled: !config, onChange: function (val) { write('openRequestOnClick', val) } }),
+    ),
     React.createElement(Field, { label: '暂停动画', hint: '暂停 GIF 动画，宠物保持当前帧静止。' },
       React.createElement(Switch, { checked: v.paused === true, disabled: !config, onChange: function (val) { write('paused', val) } }),
     ),
@@ -1961,6 +1964,8 @@ function mountPet(ctx) {
   var targetSessionOf = __order.targetSessionOf
   var approvalOf = __order.approvalOf
   var planReviewOf = __order.planReviewOf
+  var requestClick = __order.createRequestClick(window, openSession)
+  document.addEventListener('pointerdown', requestClick.cancel, true)
   function orderSessions(sessions) {
     return __order.orderSessions(sessions, currentSessionId)
   }
@@ -2624,6 +2629,7 @@ function mountPet(ctx) {
     if (frontCard && bubbleDots.parentNode !== frontCard) frontCard.appendChild(bubbleDots)
     bubbleStack.style.display = snapshot.bubble !== false && count > 0 ? 'flex' : 'none'
     syncBubbleIdle({ ...snapshot, sessions: sessions }, snapshot.bubble !== false && count > 0)
+    return topEntry
   }
   // Follow the user's current conversation so its bubble ranks on top of
   // same-priority peers (the "which dialog is on top" rule).
@@ -2709,11 +2715,12 @@ function mountPet(ctx) {
     syncDotTip()
     var cur = currentBubblePage
     var show = anyOn && (cur === 0 ? statusOn : usageOn)
+    var topEntry
     if (cur === 0) {
       // 状态页：显示堆叠会话卡（每会话一张 + +N 背板）
       show = show && statusOn
       bubbleStack.style.display = show ? 'flex' : 'none'
-      if (show) updateBubbles(snapshot)
+      if (show) topEntry = updateBubbles(snapshot)
       else if (petTipAnchor) hidePetTip()
       // 圆点由 updateBubbles 挂到顶卡（第一张可读卡）垂直居中；状态页不显示单气泡，避免与堆叠卡重叠成空气泡
       bubble.style.display = 'none'
@@ -2747,6 +2754,7 @@ function mountPet(ctx) {
         bubbleDetail.textContent = ''
       }
     }
+    requestClick.update(snapshot, topEntry, currentSessionId)
     fitBubble()
   }
 
@@ -2973,6 +2981,7 @@ function mountPet(ctx) {
   function setHidden(v) {
     hidden = v
     if (v) {
+      requestClick.cancel()
       bubbleLayout.reset()
       root.style.display = 'none'
       hidePetTip()
@@ -3235,18 +3244,20 @@ function mountPet(ctx) {
   // ---- interactions ----
   var dragMoved = false
   dock.addEventListener('pointerdown', function (e) {
-    if ((e.button !== undefined && e.button !== 0) || lockedNow) return
+    if (e.button !== undefined && e.button !== 0) return
+    dragMoved = false
+    var canDrag = !lockedNow
     e.preventDefault()
     var rect = dock.getBoundingClientRect()
     var startX = e.clientX - rect.left
     var startY = e.clientY - rect.top
     var ox = e.clientX
     var oy = e.clientY
-    dragMoved = false
-    petDragging = true
+    petDragging = canDrag
     syncPetCursor()
     function onMove(ev) {
       if (Math.abs(ev.clientX - ox) + Math.abs(ev.clientY - oy) > 6) dragMoved = true
+      if (!canDrag || lockedNow) return
       root.style.right = 'auto'
       root.style.bottom = 'auto'
       var w = root.offsetWidth || 180
@@ -3263,7 +3274,7 @@ function mountPet(ctx) {
       window.removeEventListener('pointercancel', onUp)
       petDragging = false
       syncPetCursor()
-      if (dragMoved) {
+      if (dragMoved && canDrag && !lockedNow) {
         var r = root.getBoundingClientRect()
         // 拖动结束：落点折算成锚点存档，之后换屏/改尺寸都按这组边距还原
         saveAnchorAt({ x: r.left, y: r.top })
@@ -3277,7 +3288,8 @@ function mountPet(ctx) {
   dock.addEventListener('click', function () {
     if (dragMoved) return
     // 气泡处于「空闲收起」态时，单击宠物只负责展开，不顺手换表情。
-    if (bubbleCollapsed) { expandBubble(); return }
+    if (bubbleCollapsed && (bubbleStack.style.display !== 'none' || bubble.style.display !== 'none')) { expandBubble(); return }
+    if (requestClick.click()) return
     var candidates = MOOD_ORDER.filter(function (m) { return m !== currentMood })
     var pick = candidates[Math.floor(Math.random() * candidates.length)]
     manualOverride = { mood: pick, until: Date.now() + 1800 }
@@ -3319,6 +3331,7 @@ function mountPet(ctx) {
   // 立即开始新一轮，不再等待上一轮播完的冷却期。右键菜单「画画」复用同一入口，
   // 两端菜单因此同构（桌面端 pet-view.html 也是菜单与双击共用 playDraw）。
   function playDraw() {
+    requestClick.cancel()
     if (!lastSnapshot || lastSnapshot.pics === 0) return
     manualOverride = { mood: '01', until: Date.now() + PIC_DRAW_MS }
     sync()
@@ -3572,6 +3585,8 @@ function mountPet(ctx) {
   function teardownPetClient() {
     if (tornDown) return
     tornDown = true
+    requestClick.cancel()
+    document.removeEventListener('pointerdown', requestClick.cancel, true)
     if (activePetTeardown === teardownPetClient) activePetTeardown = null
     clearReportedCurrentSession()
     clearReportedHostTheme()

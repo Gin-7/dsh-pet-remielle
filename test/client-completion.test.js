@@ -137,13 +137,38 @@ function checkmark(harness) {
   return action
 }
 
-test('网页审批正文只打开对话，勾选后等切换成功再点对应会话的允许一次', () => {
+test('单击桌宠和审批正文只跳转，勾选后等切换成功再允许一次', () => {
   const harness = createHarness('other', false, [], true)
+  const pet = harness.elements.find(node => node.alt === '桌宠').parentNode
+  const question = { sessionId: 'ask', state: 'WAITING', ask: true, phase: 'computer-use' }
+  harness.send({ ...base, sessions: [question, pending] })
+  harness.click(pet)
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.opened, ['desk'])
+  harness.click(pet)
+  harness.send({ ...base, showBubble: false, sessions: [question] })
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.opened, ['desk'], '顶卡变化时取消原点击')
+  harness.click(pet)
+  harness.flushTitleTimers()
+  for (const snapshot of [
+    { sessions: [pending], openRequestOnClick: false },
+    { sessions: [{ state: 'WAITING', sessionId: 'blocked', mood: '05' }] },
+    { sessions: [], mood: '05' },
+  ]) {
+    harness.send({ ...base, ...snapshot })
+    harness.click(pet)
+    harness.flushTitleTimers()
+  }
+  assert.deepEqual(harness.opened, ['desk', 'ask'])
   harness.send({ ...base, sessions: [pending] })
+  harness.click(pet)
+  pet.listeners.get('dblclick')[0]()
+  harness.flushTitleTimers()
   harness.click(harness.card(pending.message))
   harness.select('desk')
   harness.flushTitleTimers()
-  assert.deepEqual(harness.opened, ['desk'])
+  assert.deepEqual(harness.opened, ['desk', 'ask', 'desk'])
   assert.deepEqual(harness.allowClicks, [])
   harness.select('other')
   harness.click(checkmark(harness))
