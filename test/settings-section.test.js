@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import markdown from '../src/markdown.cjs'
+import bubbleTitle from '../src/bubble-title.cjs'
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const client = new Script(readFileSync(new URL('../src/client.core.js', import.meta.url), 'utf8'), { filename: 'client.core.js' })
@@ -54,7 +55,7 @@ function load({ bundle = manifest.name, credentials, ...responses } = {}) {
   const sandbox = {
     module: {}, require(name) { assert.equal(name, 'react'); return React },
     RM_PLUGIN_PACKAGE: bundle, RM_PLUGIN_VERSION: '0.0.0',
-    window: { addEventListener() {}, __rm2Markdown: markdown },
+    window: { addEventListener() {}, __rm2Markdown: markdown, __rm2BubbleTitle: bubbleTitle },
     document: { createElement, addEventListener() {} },
     setTimeout, clearTimeout,
     async fetch(url, options = {}) {
@@ -110,7 +111,7 @@ test('新旧宿主保留宠物管理入口，插件详情按完整包名复用�
     assert.equal(page.type, section.render)
     const tree = component(page.type, page.props)()
     assert.ok(!tree.some(({ type }) => type === 'h3'))
-    assert.deepEqual(tree.filter(({ type }) => type === 'button').map(({ children }) => children[0]),
+    assert.deepEqual(tree.filter(({ type, props }) => type === 'button' && props.key).map(({ children }) => children[0]),
       ['外观', '宠物', '行为', '桌面悬浮', '关于'])
   }
 })
@@ -177,7 +178,7 @@ test('桌面运行期间锁住两个清理入口，停止后只允许清理存�
   }
 })
 
-test('气泡滑块连续拖动只提交尾值，正确处理关闭、常驻和恢复内容', async (context) => {
+test('气泡设置合并滑块写入，支持关闭、常驻、独立宽高和重置', async (context) => {
   const clock = context.mock.timers
   clock.enable({ apis: ['setTimeout'] })
   const { open, render, writes } = load({ config: { showBubble: false, showBubbleStatus: false, showBubbleUsage: false } })
@@ -201,6 +202,24 @@ test('气泡滑块连续拖动只提交尾值，正确处理关闭、常驻和�
     ['PATCH', root + 'config', { showBubble: true, bubbleIdleSec: 0 }],
     ['PATCH', root + 'config', { showBubble: false }],
   ])
+  await open('外观')
+  const control = label => render().find(({ props }) => props['aria-label'] === label).props
+  const change = (label, value) => control(label).onChange({ target: { value } })
+  assert.equal(control('最大宽度').value, 440)
+  change('气泡宽度', 'fixed')
+  change('固定宽度', 320)
+  change('上下留白', 12)
+  clock.tick(250)
+  assert.deepEqual(writes.slice(3).map(write => write[2]), [
+    { bubbleAutoWidth: false }, { bubbleFixedWidth: 320 }, { bubblePaddingY: 12 },
+  ])
+  change('气泡高度', 'fixed')
+  change('固定高度', 110)
+  button(render(), '恢复气泡宽高默认值').onClick()
+  clock.tick(250)
+  assert.equal(control('上下留白').value, 10)
+  assert.equal(control('气泡宽度').value, 'auto')
+  assert.deepEqual(writes.at(-1)[2], bubbleTitle.layoutDefaults)
 })
 
 test('更新说明安全渲染，超时日志保持纯文本且手动更新打开本包仓库', async () => {

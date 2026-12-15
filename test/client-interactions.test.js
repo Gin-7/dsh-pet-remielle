@@ -123,7 +123,9 @@ test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，�
   assert.equal(image.style.transform, 'scaleX(-1)')
   assert.equal(stack.style.transform, undefined)
   assert.equal(stack.style.zoom, '0.75')
+  harness.send({ ...base, scale: 0.75, showBubbleStatus: false, showBubbleUsage: true })
   assert.equal(bubble.style.zoom, '0.75')
+  harness.send({ ...base, scale: 0.75, mirror: true })
 
   const dock = harness.elements.find((node) => node.title === '拖动我 · 点击互动 · 右键菜单')
   dock.listeners.get('contextmenu')[0]({ preventDefault() {}, stopPropagation() {} })
@@ -135,6 +137,7 @@ test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，�
     scale.listeners.get('input')[0]()
   }
   assert.equal(image.style.width, '270px')
+  assert.equal(stack.style.zoom, '1.5')
   assert.deepEqual(writes(), [])
   harness.flushTitleTimers()
   assert.deepEqual(writes(), [{ scale: 1.5 }])

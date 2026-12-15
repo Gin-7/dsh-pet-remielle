@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { cardHeightOf } from './helpers/card-height.mjs'
-import { CLIENT_CORE, base, createHarness } from './helpers/client-harness.mjs'
+import { base, createHarness } from './helpers/client-harness.mjs'
 
 const approval = { sessionId: 'approve', state: 'WAITING', phase: 'approval', message: '等待确认', approval: true }
 
@@ -82,9 +80,9 @@ test('背板只显示数量，提示和跳转目标同步切换，工作区选�
   assert.equal(board.children.find((node) => node.className === 'rm2-pet-bubble-stack-count').textContent, '+2')
   const titles = harness.elements.filter((node) => node.className === 'rm2-pet-bubble-title' && node.textContent)
   assert.deepEqual(titles.map((node) => node.textContent), [first.message])
-  const height = cardHeightOf(readFileSync(CLIENT_CORE, 'utf8'))
-  const exposed = (height + Number.parseInt(board.style.marginTop, 10)) * 0.75
-  assert.ok(Math.abs(exposed - 8) <= 0.5, `75% 缩放下背板露出 ${exposed}px`)
+  assert.equal(stack.style.paddingBottom, '11px')
+  assert.equal(board.style.top, stack.style.paddingBottom)
+  assert.equal(board.style.marginTop, undefined)
   assert.match(board.dataset.rm2Tip, /demo · 第二个对话/)
 
   harness.send({ ...base, sessions: [first, third] })
@@ -99,5 +97,6 @@ test('背板只显示数量，提示和跳转目标同步切换，工作区选�
   assert.equal(top(harness), harness.card(third.message))
   harness.send({ ...base, sessions: [third] })
   assert.equal(board.removed, true)
+  assert.equal(stack.style.paddingBottom, '0px')
   assert.equal(stack.children.length, 1)
 })
