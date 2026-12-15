@@ -259,12 +259,11 @@ test/                 # node --test
 
 ### Publishing to npm
 
-```powershell
-npm login
-pnpm version patch    # Bump version
-pnpm pack --dry-run   # Check what will be published (no node_modules / vendor)
-pnpm publish
-```
+In the npm package settings, configure GitHub Actions as a trusted publisher for `Gin-7/dsh-pet-remielle` and `release.yml`. Allow `npm publish`. The workflow uses OIDC and requires no stored npm token.
+
+1. Update the version in `package.json` and add the matching section in `CHANGELOG.md`. Run `npm run build:client` and `npm pack --dry-run`, then merge the changes including `lib/client.js` into upstream `main`.
+2. Once CI passes, tag the upstream commit with `v<version>`. Only stable tags such as `v0.4.9` trigger publication.
+3. Check the “发布” run in Actions, `npm view dsh-pet-remielle@latest version`, and the GitHub Release asset. The workflow runs the full suite and publishes the same archive to both destinations. If interrupted, rerun the workflow. Any existing archive must match its expected digest.
 
 > Published content is controlled by the `files` field: `src/`, `lib/client.js`, `assets/`, `scripts/`, `test/`, `cordis.patch.yml`, `NOTICE`, `README.md`. The `vendor/` (Electron runtime) is not published — desktop mode downloads it on demand.
 

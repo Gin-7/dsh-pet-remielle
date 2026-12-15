@@ -267,12 +267,11 @@ test/                 # node --test
 
 ### 发布到 npm
 
-```powershell
-npm login
-pnpm version patch    # 升版本
-pnpm pack --dry-run   # 检查发布内容（不含 node_modules / vendor）
-pnpm publish
-```
+首次配置时，在 npm 包设置的 Trusted Publishing 中选择 GitHub Actions，填写上游仓库 `Gin-7/dsh-pet-remielle` 和工作流文件名 `release.yml`，允许 `npm publish`。工作流使用 OIDC，无需保存 npm 令牌。
+
+1. 更新 `package.json` 版本和 `CHANGELOG.md` 的对应章节，运行 `npm run build:client` 和 `npm pack --dry-run`，将改动和 `lib/client.js` 一起合入上游 `main`。
+2. 等待 CI 通过，在上游给该提交打 `v<版本号>` 标签。仅正式版标签（如 `v0.4.9`）触发发布。
+3. 在 Actions 中确认「发布」成功，核对 `npm view dsh-pet-remielle@latest version` 和 GitHub Release 附件。工作流先跑全量测试，再将同一个压缩包发布到两处。若发布中断，可重跑该工作流，已有同版本的包必须通过摘要校验。
 
 > 发布内容由 `files` 字段限定：`src/`、`lib/client.js`、`assets/`、`scripts/`、`test/`、`cordis.patch.yml`、`NOTICE`、`README.md`。`vendor/`（旧版 Electron 运行时位置）不发布；新安装把运行时缓存在插件包外，桌面模式按需下载一次后跨更新复用。
 
