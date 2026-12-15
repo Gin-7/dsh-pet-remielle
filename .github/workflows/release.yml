@@ -1,0 +1,107 @@
+name: 发布
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'Gin-7/dsh-pet-remielle' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 核对上游提交、包名和版本
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import pkg from './package.json' with { type: 'json' }
+          assert.equal(pkg.name, process.env.GITHUB_REPOSITORY.split('/')[1])
+          assert.equal(pkg.repository.url, `https://github.com/${process.env.GITHUB_REPOSITORY}.git`)
+          assert.equal(`v${pkg.version}`, process.env.GITHUB_REF_NAME)
+          NODE
+      - name: 检查源码、完整测试和构建产物
+        run: |
+          npm install --omit=peer --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm run check
+          npm run test:all
+          git diff --exit-code -- lib/client.js
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 提取本版更新说明并打包
+        run: |
+          awk -v heading="[${GITHUB_REF_NAME#v}]" '
+            /^## / { if (found) exit; found = ($2 == heading); next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
+          npm pack --ignore-scripts --offline --pack-destination "$RUNNER_TEMP"
+      - name: 核对 npm 上的同名版本
+        id: registry
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          import assert from 'node:assert/strict'
+          import pkg from './package.json' with { type: 'json' }
+          const archive = `${pkg.name}-${pkg.version}.tgz`
+          const bytes = readFileSync(`${process.env.RUNNER_TEMP}/${archive}`)
+          const response = await fetch(`https://registry.npmjs.org/${pkg.name}/${pkg.version}`)
+          if (response.status !== 404) {
+            if (!response.ok) throw new Error(`npm 查询失败，HTTP ${response.status}`)
+            const { dist } = await response.json()
+            assert.equal(dist.integrity, `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
+              'npm 已有同版本，但压缩包内容不同')
+          }
+          appendFileSync(process.env.GITHUB_ENV, `ARCHIVE=${archive}\n`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `publish=${response.status === 404}\n`)
+          NODE
+      - name: 使用 npm 可信发布
+        if: steps.registry.outputs.publish == 'true'
+        run: npm publish "$RUNNER_TEMP/$ARCHIVE" --access public --provenance --ignore-scripts
+      - name: 创建 GitHub Release 或补齐缺失的附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="$RUNNER_TEMP/$ARCHIVE"
+          if release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME"); then
+            if jq -e --arg file "$ARCHIVE" 'any(.assets[]; .name == $file)' <<< "$release" >/dev/null; then
+              digest="sha256:$(sha256sum "$archive" | cut -d' ' -f1)"
+              jq -e --arg file "$ARCHIVE" --arg digest "$digest" \
+                'any(.assets[]; .name == $file and .digest == $digest)' <<< "$release"
+            else
+              gh release upload "$GITHUB_REF_NAME" "$archive"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "$archive" --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
