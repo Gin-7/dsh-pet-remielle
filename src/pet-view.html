@@ -1200,7 +1200,7 @@
     // 打开该会话即已读：当前对话的耐久 ERROR 不再当提醒卡（与网页端同构）。
     if (currentSessionId) {
       sessions = sessions.filter(function (entry) {
-        return !(entry && entry.state === 'ERROR' && targetSessionOf(entry) === currentSessionId)
+        return !(entry && !entry.manualUnread && entry.state === 'ERROR' && targetSessionOf(entry) === currentSessionId)
       })
     }
     if (sessions.length === 0 && snapshot.enabled !== false) {

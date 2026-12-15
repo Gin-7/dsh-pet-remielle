@@ -263,6 +263,7 @@ export class PetReducer {
 
     switch (event.type) {
       case 'turn/start':
+        record.turn = event.data?.turn
         record.turnActive = true
         record.openTools.clear()
         record.ptcTools.clear()
@@ -406,6 +407,7 @@ export class PetReducer {
         return this.#render()
 
       case 'turn/end':
+        if (event.data?.turn > 0) record.turn = event.data.turn
         return this.#turnEnd(record, event)
 
       default:

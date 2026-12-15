@@ -2075,6 +2075,10 @@ function mountPet(ctx) {
   var completionAckPending = new Set()
   function acknowledgeCompletion(sessionId, attempt) {
     if (disposed || !sessionId) return
+    if (lastSnapshot?.sessions?.some(function (entry) { return entry.fromReading && targetSessionOf(entry) === sessionId })) {
+      completionAckPending.delete(sessionId)
+      return
+    }
     var retry = attempt || 0
     if (retry === 0 && completionAckPending.has(sessionId)) return
     completionAckPending.add(sessionId)
@@ -2194,18 +2198,31 @@ function mountPet(ctx) {
     var request = pending?.getSnapshot().get(sessionId)
     openSession(sessionId)
     if (!approvalId || (pending && (request?.kind !== 'approval' || !request.answerable))) return
+    if (request?.sessionId !== undefined && request.sessionId !== sessionId) return
+    if (!pending && sessionStatus) return
     var deadline = Date.now() + 4000
     function matchesApproval(snapshot) {
       var entry = snapshot?.sessions?.find(function (item) { return item.sessionId === sessionId })
       return entry?.approval && entry.approvalId === approvalId
-        && (!entry.approvalCallId || !request?.callId || entry.approvalCallId === request.callId)
+        && (!pending || entry.approvalCallId === request.callId)
     }
-    var tryClick = function () {
+    var tryClick = async function () {
       if (disposed || Date.now() > deadline || !matchesApproval(lastSnapshot)) return
       if (pending && (pending.getSnapshot().get(sessionId) !== request || !request.answerable || clickedApprovals.has(request))) return
-      if (currentSessionIdOf() === sessionId && clickNativeAllowOnce(sessionId, request?.key)) {
-        if (request) clickedApprovals.add(request)
-        return
+      if (currentSessionIdOf() === sessionId) {
+        if (typeof request?.answer === 'function') {
+          clickedApprovals.add(request)
+          try {
+            await request.answer('allowed-once')
+          } catch {
+            console.warn('[dsh-pet-remielle] 审批未确认，请在会话里检查当前请求')
+          }
+          return
+        }
+        if (clickNativeAllowOnce(sessionId, request?.key)) {
+          if (request) clickedApprovals.add(request)
+          return
+        }
       }
       window.setTimeout(tryClick, 50)
     }
@@ -2426,6 +2443,7 @@ function mountPet(ctx) {
     armBubbleIdleTimer(false)
   }
 
+  var sessionStatus = optionalService('uiSession.sessionStatus') || optionalService('uiSession')?.sessionStatus
   function updateBubbles(snapshot) {
     if (!snapshot) return
     // A present sessions[] is authoritative even when empty. Falling back to
@@ -2445,11 +2463,11 @@ function mountPet(ctx) {
     // 宿主会把该会话收成 IDLE；这里先从牌叠拿掉，避免等下一帧 SSE。
     if (currentVisible && currentSessionId) {
       sessions = sessions.filter(function (entry) {
-        return !(entry && entry.state === 'ERROR' && targetSessionOf(entry) === currentSessionId)
+        return !(entry && !entry.manualUnread && entry.state === 'ERROR' && targetSessionOf(entry) === currentSessionId)
       })
     }
     sessions = sessions.map(function (entry) {
-      if (!currentVisible || !entry || !completionOf(entry) || targetSessionOf(entry) !== currentSessionId) return entry
+      if (!currentVisible || !entry || entry.manualUnread || !completionOf(entry) || targetSessionOf(entry) !== currentSessionId) return entry
       // 已读不在这里做（见 ackCurrentSessionCompletion：渲染会被桌面模式短路），
       // 这里只负责把已读的卡从牌叠里摘掉。
       if (entry.state === 'SUCCESS' && entry.pulseUntil > Date.now()) {
@@ -2457,12 +2475,10 @@ function mountPet(ctx) {
       }
       return null
     }).filter(Boolean)
-    // 兜底：插件完成提醒只认 SUCCESS，而 DSH 侧边栏绿点（SessionSummary.completed）涵盖任意"运行结束"
-    // （含被中断/停止/异常终止）的会话。这里从 sessions.list.getSnapshot().byId 补入这些"侧边栏有绿点、
-    // 但 host 未生成完成卡"的会话；existingIds 去重避免与 host 已生成的 completion:<id> 重复。
     try {
       if (ctx && ctx.sessions && ctx.sessions.list && typeof ctx.sessions.list.getSnapshot === 'function') {
         var listSnap = ctx.sessions.list.getSnapshot()
+        var statuses = sessionStatus?.getSnapshot?.()
         var byId = (listSnap && typeof listSnap.byId === 'object') ? listSnap.byId : null
         var existingIds = new Set()
         for (var ei = 0; ei < sessions.length; ei++) existingIds.add(sessions[ei].sessionId)
@@ -2470,7 +2486,8 @@ function mountPet(ctx) {
           for (var sid in byId) {
             if (!Object.prototype.hasOwnProperty.call(byId, sid)) continue
             var item = byId[sid]
-            if (!item || item.completed !== true) continue
+            var status = statuses?.get(sid)
+            if (!item || (status ? !status.completionUnread : item.completed !== true)) continue
             // 子会话（subagent）不进牌叠：开关打开时宿主会自己生成 completion:<sid>
             // 卡（reducer 只在 includeSubagents=false 时忽略子会话事件），网页端再兜底
             // 合成一张，会让关掉开关的用户照样看到子 Agent 的完成提醒。
@@ -2479,23 +2496,23 @@ function mountPet(ctx) {
             // 兜底是那种情况下唯一的提醒来源。
             if (item.origin === 'subagent') continue
             if (existingIds.has(sid) || existingIds.has('completion:' + sid)) continue
-            if (item.running === true || (currentVisible && sid === currentSessionId)) continue
+            if ((status?.running ?? item.running) || (!status && currentVisible && sid === currentSessionId)) continue
+            var failed = status?.completionFailed === true
+            var project = item.cwd && String(item.cwd).split(/[\\/]/).filter(Boolean).pop()
             sessions.push({
               sessionId: 'completion:' + sid,
               targetSessionId: sid,
-              state: 'SUCCESS',
-              completed: true,
-              completionNotification: true,
-              // 标题不用 displayTitle/title（那是会话首条用户消息原文，直接上泡
-              // 会把原始提问文本泄漏到气泡第一行），改用与宿主 status-copy.js
-              // success 同池的固定文案；种子取 sessionId，同一张卡文案保持稳定。
-              message: SUCCESS_COPY_POOL[seedNumberOf(sid) % SUCCESS_COPY_POOL.length],
-              detail: (item.cwd && String(item.cwd).split(/[\\/]/).filter(Boolean).pop())
-                ? '已完成 · ' + String(item.cwd).split(/[\\/]/).filter(Boolean).pop()
-                : '已完成',
+              state: failed ? 'ERROR' : 'SUCCESS',
+              completed: !failed,
+              completionNotification: !failed,
+              attention: failed,
+              ...(status ? __bubbleTitle.unreadCopy(project, failed) : {
+                message: SUCCESS_COPY_POOL[seedNumberOf(sid) % SUCCESS_COPY_POOL.length],
+                detail: project ? '已完成 · ' + project : '已完成',
+                mood: '03',
+              }),
               title: item.title,
-              project: (item.cwd && String(item.cwd).split(/[\\/]/).filter(Boolean).pop()) || undefined,
-              mood: '03',
+              project: project || undefined,
               updatedAt: item.updatedAt || Date.now(),
             })
             existingIds.add('completion:' + sid)
@@ -2616,7 +2633,7 @@ function mountPet(ctx) {
     }
     bubbleStack.style.display = snapshot.bubble !== false && count > 0 ? 'flex' : 'none'
     if (count === 0) bubbleStack.style.width = ''
-    syncBubbleIdle(snapshot, snapshot.bubble !== false && count > 0)
+    syncBubbleIdle({ ...snapshot, sessions: sessions }, snapshot.bubble !== false && count > 0)
   }
   // Follow the user's current conversation so its bubble ranks on top of
   // same-priority peers (the "which dialog is on top" rule).
@@ -2640,6 +2657,9 @@ function mountPet(ctx) {
     // 停留余额页时把牌叠强制显示出来，与单气泡短暂重叠
     if (lastSnapshot) updateBubble(lastSnapshot)
   }
+  var unsubscribeStatus = sessionStatus?.subscribe?.(function () {
+    if (!disposed && lastSnapshot && !lastSnapshot.desktopActive) updateBubble(lastSnapshot)
+  })
   if (ctx && ctx.sessions && ctx.sessions.list && typeof ctx.effect === 'function') {
     var sessionList = ctx.sessions.list
     currentSessionId = currentSessionIdOf()
@@ -3569,6 +3589,7 @@ function mountPet(ctx) {
     clearReportedCurrentSession()
     clearReportedHostTheme()
     disposed = true
+    unsubscribeStatus?.()
     window.removeEventListener('pagehide', clearReportedCurrentSession)
     window.removeEventListener('beforeunload', clearReportedCurrentSession)
     window.removeEventListener('blur', clearReportedCurrentSession)

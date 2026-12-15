@@ -5,7 +5,7 @@ export const CLIENT = new URL('../../lib/client.js', import.meta.url)
 export const CLIENT_CORE = new URL('../../src/client.core.js', import.meta.url)
 const loadClient = new Function('window', 'document', 'EventSource', 'fetch', 'navigator', 'Blob', readFileSync(CLIENT, 'utf8'))
 
-export function createHarness(initialCurrent = 'other', autoSelect = true, snapshotItems = [], modernNavigation = false, withLayout = true) {
+export function createHarness(initialCurrent = 'other', autoSelect = true, snapshotItems = [], modernNavigation = false, withLayout = true, services = {}) {
   const elements = []
   const fetches = []
   const opened = []
@@ -284,6 +284,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     sessions,
     remote,
     get(name) {
+      if (Object.hasOwn(services, name)) return services[name]
       if (modernNavigation && name === 'uiWorkspace') return uiWorkspace
       if (name === 'layout') return withLayout ? layout : undefined
       if (name === 'remote') return remote

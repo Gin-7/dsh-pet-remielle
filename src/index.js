@@ -48,6 +48,7 @@ import { localHostOk } from './local-access.js'
 import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.js'
 
 const { compareSessions } = createRequire(import.meta.url)('./session-order.cjs')
+const { unreadCopy } = createRequire(import.meta.url)('./bubble-title.cjs')
 const { DESKTOP_ORIGIN, OPEN_WEB_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
 const {
   isProcessAlive: isPetWindowPidAlive,
@@ -328,7 +329,7 @@ export function createConfigHandler(settings) {
 }
 
 export function applyCompletionAck(completionQueue, pulse, sessionId, { clearPulse = false } = {}) {
-  completionQueue.delete(sessionId)
+  if (!completionQueue.get(sessionId)?.fromReading) completionQueue.delete(sessionId)
   if (clearPulse && pulse?.sessionId === sessionId && pulse.state === PetState.SUCCESS) return null
   return pulse
 }
@@ -809,6 +810,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
     const sessions = stateEntries.map((entry) => {
       if (activePulse && activePulse.sessionId === entry.sessionId) {
         pulseMatched = true
+        if (entry.phase === 'computer-use') return withTitle(entry)
         return withTitle({
           ...entry,
           state: activePulse.state,
@@ -849,7 +851,9 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
         title: activePulse.title,
       }))
     }
+    const currentId = currentOf() || undefined
     for (const completion of completionsOf()) {
+      if (!completion.manualUnread && completion.sessionId === currentId && completion.fromReading) continue
       const liveIndex = sessions.findIndex((entry) => entry.sessionId === completion.sessionId)
       if (liveIndex >= 0) {
         const live = sessions[liveIndex]
@@ -858,7 +862,11 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
             ...live,
             targetSessionId: completion.sessionId,
             completionNotification: true,
+            manualUnread: completion.manualUnread,
+            fromReading: completion.fromReading,
           }
+        } else if (live.state === PetState.ERROR && completion.manualUnread) {
+          sessions[liveIndex] = { ...live, manualUnread: true }
         }
         continue
       }
@@ -866,18 +874,17 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
         ...completion,
         sessionId: `completion:${completion.sessionId}`,
         targetSessionId: completion.sessionId,
-        state: PetState.SUCCESS,
+        state: completion.failed ? PetState.ERROR : PetState.SUCCESS,
         mood: completion.mood ?? '03',
-        completed: true,
-        completionNotification: true,
-        attention: false,
+        completed: !completion.failed,
+        completionNotification: !completion.failed,
+        attention: !!completion.failed,
         approval: false,
         ask: false,
         planReview: false,
       }))
     }
     for (let i = 0; i < sessions.length; i += 1) sessions[i] = withProject(sessions[i])
-    const currentId = currentOf() || undefined
     sessions.sort((left, right) => compareSessions(left, right, currentId))
     return {
       ok: true,
@@ -916,7 +923,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       // 说明自己是宿主重挂载后残留的上一代僵尸，立即自拆（issue #34）。
       bootId: bootIdOf() || undefined,
       // 网页端上报的「用户正在看的会话」；空串=清除，回落为缺失（JSON 序列化时省略该字段）
-      currentSessionId: currentOf() || undefined,
+      currentSessionId: currentId,
       // 网页端上报的宿主主题（'dark' / 'light'）；字段缺失=没有网页在线或上报过期，
       // 桌面悬浮窗据此回落系统主题。桌面窗是独立窗口，本身读不到宿主页面主题。
       hostTheme: themeOf() || undefined,
@@ -1163,6 +1170,34 @@ export async function migratePlatformToken({ settings, credentials, logger = con
     logger.warn?.(`dsh-pet-remielle: platform token migration skipped (${error?.message ?? error})`)
     return false
   }
+}
+
+function followSessionReading(scope, accept, logger) {
+  const service = hostService(scope, 'sessionStatus')
+  if (typeof service?.follow !== 'function') return
+  const controller = new AbortController()
+  const { signal } = controller
+  let retry
+  scope.effect(() => () => {
+    clearTimeout(retry)
+    controller.abort()
+  })
+  async function follow() {
+    try {
+      for await (const frame of service.follow(signal)) {
+        if (signal.aborted) return
+        if (frame.type === 'baseline') await accept(frame.items, true, signal)
+        if (frame.type === 'changed') await accept([frame.state], false, signal)
+      }
+    } catch {
+      if (!signal.aborted) logger.warn?.('DSH 阅读状态同步中断，稍后重试')
+    }
+    if (!signal.aborted) {
+      retry = setTimeout(follow, 3000)
+      retry.unref?.()
+    }
+  }
+  follow()
 }
 
 function mount(ctx, config = {}, eventCtx = ctx) {
@@ -1428,6 +1463,21 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     if (!cwd) return undefined
     return workspaceTitles.get(workspaceKey(cwd))
   }
+  const computerRequests = new Set()
+  const visibleStates = () => {
+    const states = reducer.states()
+    if (!computerRequests.size) return states
+    const byId = new Map(states.map(entry => [entry.sessionId, entry]))
+    for (const request of computerRequests) {
+      if (request.subagent && !reducer.includeSubagents) continue
+      const { sessionId, message, updatedAt } = request
+      byId.set(sessionId, {
+        sessionId, message, updatedAt, state: PetState.WAITING, phase: 'computer-use', mood: '05',
+        project: byId.get(sessionId)?.project, detail: '请在会话中确认', ask: true, attention: true,
+      })
+    }
+    return [...byId.values()]
+  }
   const serveState = createStateSnapshot({
     getLatest: () => latest,
     getPulse: () => pulse,
@@ -1437,7 +1487,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getDesktopStatus: () => desktopStatus,
     getWebClients: () => (hubRef ? hubRef.webSize : 0),
     getActivePet: () => registry.pets.find((pet) => pet.id === registry.activePetId),
-    getStates: () => reducer.states(),
+    getStates: visibleStates,
     getCompletions: () => [...completionQueue.values()],
     getCurrent: () => currentSessionNow(),
     getTheme: () => (Date.now() - reportedHostThemeAt < HOST_THEME_TTL_MS ? reportedHostTheme : ''),
@@ -1465,6 +1515,41 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     const id = String(session?.header?.id ?? session?.id ?? '')
     return id || null
   }
+  const clearComputerRequests = (sessionId) => {
+    const before = computerRequests.size
+    for (const request of computerRequests) {
+      if (request.sessionId === sessionId) computerRequests.delete(request)
+    }
+    return before !== computerRequests.size
+  }
+  const notifyQuestions = () => {
+    try { hub.broadcast() } catch { logger.warn?.('电脑操作提醒刷新失败') }
+  }
+  const offQuestions = eventCtx.on('user-questions/request', async (request, next) => {
+    const item = request.questions?.length === 1 && request.questions[0]
+    const session = request.agent?.session
+    const sessionId = completionSessionIdOf(session)
+    if (!sessionId || request.signal?.aborted || item?.intent?.kind !== 'approval'
+      || (item.id !== 'cua-app-access' && item.id !== 'cua-system-input')) return next()
+    const reminder = {
+      sessionId, subagent: isSubagent(session), updatedAt: Date.now(),
+      message: item.id === 'cua-app-access' ? '等待应用访问授权' : '等待系统输入授权',
+    }
+    const remove = () => {
+      if (!computerRequests.delete(reminder)) return
+      watchdog.feed(sessionId)
+      notifyQuestions()
+    }
+    computerRequests.add(reminder)
+    request.signal?.addEventListener('abort', remove, { once: true })
+    try {
+      notifyQuestions()
+      return await next()
+    } finally {
+      request.signal?.removeEventListener('abort', remove)
+      remove()
+    }
+  }, { global: true, prepend: true })
   const dropCompletion = (session) => {
     const id = completionSessionIdOf(session)
     if (!id || !completionQueue.delete(id)) return
@@ -1473,14 +1558,61 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     hub.broadcast()
   }
   const dismissErrorIfNeeded = (sessionId) => {
-    if (!sessionId) return
-    const hadError = reducer.states().some((entry) => entry.sessionId === sessionId && entry.state === PetState.ERROR)
-    if (!hadError) return
+    if (reducer.sessions.get(sessionId)?.state !== PetState.ERROR) return
     for (const message of reducer.dismissError(sessionId)) onMessage(message)
     // #render 只在选中会话签名变化时发消息；后台 ERROR 已读时可能返回 []，
     // 但 states() 已经少了这张卡，必须照样推快照。
     hub.broadcast()
   }
+  const syncReading = async (records, baseline, signal) => {
+    let changed = false
+    if (baseline) {
+      const available = new Set(records.map(record => record.sessionId))
+      for (const [id, entry] of completionQueue) {
+        if (entry.fromReading && !available.has(id)) {
+          completionQueue.delete(id)
+          subagentSessionIds.delete(id)
+          changed = true
+        }
+      }
+    }
+    for (const { sessionId, completedTurn, readTurn, manualUnread, failed } of records) {
+      if (completedTurn < (reducer.sessions.get(sessionId)?.turn ?? 0)) continue
+      if (!manualUnread && completedTurn <= readTurn) {
+        if (completionQueue.delete(sessionId)) {
+          subagentSessionIds.delete(sessionId)
+          changed = true
+        }
+        if (failed) dismissErrorIfNeeded(sessionId)
+        continue
+      }
+      let session = ctx.sessions?.get?.(sessionId)
+      if (!session && !completionQueue.has(sessionId)) {
+        try {
+          session = await hostService(ctx, 'sessionPersistence')?.stat?.(sessionId, { signal })
+        } catch {
+          if (signal.aborted) return
+          continue
+        }
+        if (signal.aborted) return
+        if (!session || completedTurn < (reducer.sessions.get(sessionId)?.turn ?? 0)) continue
+      }
+      const existing = completionQueue.get(sessionId)
+      if (isSubagent(session)) {
+        if (!reducer.includeSubagents) continue
+        subagentSessionIds.add(sessionId)
+      }
+      const project = existing?.project ?? session?.header?.cwd?.split(/[\\/]/).filter(Boolean).pop()
+      completionQueue.set(sessionId, {
+        sessionId, project, updatedAt: existing?.updatedAt ?? Date.now(),
+        ...(existing?.completedAt && !failed ? existing : unreadCopy(project, failed)),
+        fromReading: true, manualUnread, failed,
+      })
+      changed = true
+    }
+    if (changed) hub.broadcast()
+  }
+  ctx.inject?.(['sessionStatus'], scope => followSessionReading(scope, syncReading, logger))
   // timed 提问：阻塞式 schema 不会进 userQuestions 投影，只有 timed 模式在前台
   // 等待结束后仍可回答，投影里保留 state==='continued' 的条目。宿主投影服务可能
   // 不存在（0.2.1 或未挂载），取不到就静默跳过，绝不影响既有渲染。
@@ -1505,11 +1637,13 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     }
     // 看门狗活跃度：任何事件都刷新该会话的「最近活动」时间戳；
     // turn/end 已收尾回合，条目随之移除，不再参与悬挂判定。
-    watchdog.feed(completionSessionIdOf(session))
-    if (eventType === 'turn/end') watchdog.end(completionSessionIdOf(session))
+    const sessionId = completionSessionIdOf(session)
+    const clearedQuestion = (eventType === 'turn/end' || eventType === 'turn/start') && clearComputerRequests(sessionId)
+    if (eventType === 'turn/end') watchdog.end(sessionId)
+    else watchdog.feed(sessionId)
+    if (eventType === 'turn/start' && pulse?.sessionId === sessionId) pulse = null
     if (eventType === 'turn/start' || eventType === 'tool/call') dropCompletion(session)
     const outgoing = [...reducer.handle(session, event), ...syncAnswerable(session)]
-    const sessionId = completionSessionIdOf(session)
     const currentFailed = eventType === 'turn/end'
       && sessionId
       && sessionId === currentSessionNow()
@@ -1517,16 +1651,17 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     // 失败发生时人已经在这个对话里：当场已读，不进粉圈提醒。
     if (currentFailed) outgoing.push(...reducer.dismissError(sessionId))
     for (const message of outgoing) onMessage(message)
-    if (outgoing.length || currentFailed || eventType === 'session/title'
+    if (outgoing.length || currentFailed || clearedQuestion || eventType === 'session/title'
       || eventType === 'approval/asked' || eventType === 'approval/decided') hub.broadcast()
   }, { global: true })
   const offDisposed = eventCtx.on('session/disposed', (session) => {
+    const sessionId = completionSessionIdOf(session)
+    const clearedQuestion = clearComputerRequests(sessionId)
     dropCompletion(session)
-    watchdog.end(completionSessionIdOf(session))
-    for (const message of reducer.disposeSession(session)) {
-      onMessage(message)
-      hub.broadcast()
-    }
+    watchdog.end(sessionId)
+    const outgoing = reducer.disposeSession(session)
+    for (const message of outgoing) onMessage(message)
+    if (outgoing.length || clearedQuestion) hub.broadcast()
   }, { global: true })
   const offStream = eventCtx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (frame?.type !== 'chunk' || !agent?.session) return
@@ -1546,7 +1681,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   // 不校验 turn 序号（见 pet-reducer.js 的 turn/end 分支）。
   const watchdog = createTurnWatchdog()
   const watchdogTimer = setInterval(() => {
-    for (const sessionId of watchdog.tick(reducer.states())) {
+    for (const sessionId of watchdog.tick(visibleStates())) {
       watchdog.end(sessionId)
       logger.info?.(`dsh-pet-remielle: turn hung with no events, force-ending session ${sessionId} as aborted`)
       for (const message of reducer.handle(
@@ -1905,7 +2040,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           handler: createCompletionAckHandler({
             acknowledge: (sessionId, opts) => {
               pulse = applyCompletionAck(completionQueue, pulse, sessionId, opts)
-              subagentSessionIds.delete(sessionId)
+              if (!completionQueue.has(sessionId)) subagentSessionIds.delete(sessionId)
             },
             broadcast: () => hub.broadcast(),
           }),
@@ -1918,8 +2053,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           path: SESSION_OPEN_ENDPOINT,
           handler: createSessionOpenHandler({
             isKnownSession: (id) => !!ctx.sessions?.get?.(id) || completionQueue.has(id)
-              || reducer.states().some((entry) => entry.sessionId === id),
-            isApprovalPending: (id, approvalId) => !!approvalId && reducer.states().some((entry) =>
+              || visibleStates().some((entry) => entry.sessionId === id),
+            isApprovalPending: (id, approvalId) => !!approvalId && visibleStates().some((entry) =>
               entry.sessionId === id && entry.approval && entry.approvalId === approvalId),
             notify: (payload) => {
               const delivered = hub.notify(payload)
@@ -2241,6 +2376,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     offEvent?.()
     offDisposed?.()
     offStream?.()
+    offQuestions?.()
+    computerRequests.clear()
     unwatch()
     // 告别帧（issue #34）：此刻 SSE 连接还活着、路由尚未被宿主注销，先推
     // plugin-gone 让页面里所有客户端立即自拆（毫秒级消失），再关流。推不出去

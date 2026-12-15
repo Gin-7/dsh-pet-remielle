@@ -76,29 +76,53 @@ test('自动已读要求前台对话可见，兼容全局面板、桌面模式�
 
 test('侧栏补卡保留普通和 fork 会话，过滤子代理、运行中和重复提醒，标题不泄露原文', () => {
   const rows = {
-    child: { id: 'child', origin: 'subagent', parentId: 'parent', completed: true, updatedAt: 5 },
-    running: { id: 'running', running: true, completed: true, updatedAt: 4 },
-    fork: { id: 'fork', parentId: 'parent', displayTitle: '用户消息原文', completed: true, updatedAt: 3 },
-    plain: { id: 'plain', completed: true, updatedAt: 2 },
+    child: { id: 'child', origin: 'subagent', parentId: 'parent', updatedAt: 5 },
+    running: { id: 'running', updatedAt: 4 },
+    fork: { id: 'fork', parentId: 'parent', displayTitle: '用户消息原文', updatedAt: 3 },
+    plain: { id: 'plain', updatedAt: 2 },
   }
-  const harness = createHarness('current', true, rows)
+  let refresh
+  const statuses = new Map(Object.keys(rows).map(id => [id, { completionUnread: true, running: id === 'running' }]))
+  const harness = createHarness('current', true, rows, true, true, {
+    'uiSession.sessionStatus': {
+      getSnapshot: () => statuses,
+      subscribe(listener) { refresh = listener; return () => { refresh = undefined } },
+      mark() { assert.fail('不得替用户清除手动未读') },
+    },
+  })
   harness.send(base)
   const fork = visibleDeck(harness)
   assert.equal(fork.count, '+1')
   const pool = readFileSync(CLIENT_CORE, 'utf8').match(/SUCCESS_COPY_POOL\s*=\s*\[([^\]]+)\]/)[1]
   assert.deepEqual([...pool.matchAll(/'([^']+)'/g)].map((match) => match[1]), statusCopyLibrary.success)
-  assert.ok(statusCopyLibrary.success.includes(fork.title))
+  assert.match(fork.title, /未读/)
   harness.click(fork.card)
   assert.deepEqual(harness.opened, ['fork'])
 
-  rows.fork.completed = false
+  statuses.set('fork', { completionUnread: false })
+  refresh()
   harness.send({ ...base, sessions: [completed, { sessionId: 'done', state: 'WORKING', message: '新回合' }] })
   const plain = visibleDeck(harness)
   assert.equal(plain.count, '+1', '同一目标的旧完成卡应被新回合取代')
   harness.click(plain.card)
   assert.deepEqual(harness.opened, ['fork', 'plain'])
+  assert.equal(visibleDeck(harness).count, '+1', '选中后仍尊重宿主保留的未读标记')
+  statuses.set('plain', { completionUnread: false })
+  refresh()
   assert.equal(visibleDeck(harness).count, undefined)
   assert.equal(visibleDeck(harness).title, '新回合')
+  statuses.set('fork', { completionUnread: true, completionFailed: true })
+  refresh()
+  assert.match(visibleDeck(harness).card.className, /\battention\b/)
+  statuses.set('fork', { completionUnread: false })
+  refresh()
+  assert.equal(visibleDeck(harness).title, '新回合')
+  harness.dispose()
+  assert.equal(refresh, undefined)
+  const legacy = createHarness('other', true, { done: { completed: true } })
+  legacy.send(base)
+  assert.match(visibleDeck(legacy).card.className, /\bcompleted\b/)
+  assert.ok(statusCopyLibrary.success.includes(visibleDeck(legacy).title))
 })
 
 const pending = {
@@ -185,18 +209,13 @@ test('桌面审批限定会话根，旧宿主没有作用域时必须恰好有�
   assert.deepEqual(harness.allowClicks, ['allow', 'allow'])
 })
 
-test('DSH 待决交互必须仍是同一可答请求，且面板 key 匹配才允许一次', async (context) => {
-  const harness = createHarness('desk')
-  harness.dispose()
-  const request = { kind: 'approval', key: 'panel-one', answerable: true, callId: 'tool-A' }
+test('官方审批只回答当前可答请求一次，失败不重放，无接口时校验面板 key', async () => {
+  const answers = []
+  const request = { kind: 'approval', sessionId: 'desk', key: 'panel-one', answerable: true, callId: 'tool-A',
+    answer(outcome) { answers.push(outcome) } }
   const requests = new Map([['desk', request]])
-  harness.window.factory(() => ({})).apply({
+  const harness = createHarness('desk', true, [], true, true, {
     uiSession: { pendingInteractions: { getSnapshot: () => requests } },
-    sessions: { list: { getSnapshot: () => ({ current: 'desk' }), subscribe() {} }, open: harness.select },
-    effect(setup) {
-      const cleanup = setup()
-      if (typeof cleanup === 'function') context.after(cleanup)
-    },
   })
   harness.panel.getAttribute = (name) => name === 'data-approval-key' ? 'panel-one' : null
   const snapshot = { ...base, desktopActive: true, sessions: [{ ...pending, approvalCallId: 'tool-A' }] }
@@ -228,7 +247,18 @@ test('DSH 待决交互必须仍是同一可答请求，且面板 key 匹配才�
   requests.get('desk').answerable = false
   await settle()
   assert.deepEqual(harness.allowClicks, [], '重试前失去可答资格')
-  requests.set('desk', { ...request, key: 'panel-two' })
+  assert.deepEqual(answers, [])
+  requests.set('desk', { ...request, key: 'native' })
+  harness.send(approve)
+  harness.send(approve)
+  await settle()
+  assert.deepEqual(answers, ['allowed-once'])
+  requests.set('desk', { ...request, answer: async () => { throw new Error('expired') } })
+  harness.send(approve)
+  await settle()
+  await settle()
+  assert.deepEqual(harness.allowClicks, [])
+  requests.set('desk', { ...request, answer: undefined, key: 'panel-two' })
   harness.send(approve)
   harness.send(approve)
   await settle()
