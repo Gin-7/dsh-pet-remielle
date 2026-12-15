@@ -23,8 +23,17 @@ test('the host retires stalled turns after three minutes but spares active strea
   listeners.get('agent/assistant-stream')({
     agent: { session: session('stream') }, frame: { type: 'chunk', chunk: { type: 'text-delta', text: '继续' } },
   })
+  const answer = Promise.withResolvers()
+  const waiting = listeners.get('user-questions/request')({
+    agent: { session: session('busy') }, questions: [{ id: 'cua-system-input', intent: { kind: 'approval' } }],
+  }, () => answer.promise)
   timers.tick(1)
-  assert.deepEqual(await states(), { approval: 'WAITING', stream: 'THINKING' })
+  assert.deepEqual(await states(), { approval: 'WAITING', busy: 'WAITING', stream: 'THINKING' })
   timers.tick(180_000)
+  answer.resolve()
+  await waiting
+  timers.tick(30_000)
+  assert.deepEqual(await states(), { approval: 'WAITING', busy: 'WORKING' })
+  timers.tick(150_000)
   assert.deepEqual(await states(), { approval: 'WAITING' })
 })

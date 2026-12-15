@@ -27,9 +27,11 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Multi-session priority | Approval > plan review > waiting for an answer (ask_user_question) > completion reminder > waiting/error > current session > state priority > recency. Hysteresis only stabilizes the top two; third and later still rotate with recency |
 | Live push | SSE stream (auto-reconnect + polling fallback) |
 | Status bubble | Adaptive two-layer deck on both the in-page pet and the desktop window: top status card + `+N` summary backboard; message + detail (project · completed x/y · phase) |
-| Session actions | Web and desktop match: cards / `?` / `!` open the session, and `✓` allows once; clicking a card with no web client online opens DSH in the system browser |
-| Completion reminders | Persist until handled; a completion on the current session is auto-cleared only by a foreground browser tab (even while the desktop window is up), so background tabs never clear a reminder ahead of you; the desktop window only shows the reminder — opening that session (in-page jump, browser, or clicking the desktop completion card) also clears it. The already-open session has no unread dot (current Host lifetime only) |
-| Error reminders | A failed turn (model-call error, etc.) keeps the pink attention mark until that conversation is opened; a failure in the current session never becomes a reminder. Opening the session (bubble jump or sidebar) dismisses it. Approvals and questions are unchanged |
+| Session actions | Click a card, `?`, or `!` to open its session. When no web client is connected, the desktop card opens DSH in your system browser |
+| Tool approvals | `✓` allows the current request once through the DSH approval API or the native panel on older hosts. Check the session if the request changes or the answer fails |
+| Computer Use | Application access and system input requests open the session for review. Only the DSH panel lets you grant or deny access |
+| Unread reminders | Hosts with `sessionStatus` synchronize web and desktop reminders. A green dot marks completed or stopped background turns. Stopped turns show a neutral unread message. A pink ring marks errors. Older hosts keep local completion reminders |
+| Read and unread marks | DSH acknowledges a session after its contents load in the focused tab. Manual unread marks persist until you reopen the session or mark it read |
 | Balance | With both status and usage on, the left dot or a wheel on the bubble switches to the balance page (60s auto-refresh, rolling-number animation, stale fallback on network blips); stays on the current page, no auto-return |
 | Today usage | Two modes: ledger (default, token-free, balance-delta) / real-time token (platform usage API + peak/off-peak pricing, exact) |
 | Desktop float | Bundled Electron transparent always-on-top window (opt-in) |
@@ -130,7 +132,7 @@ dsh plugin --profile web add dsh-pet-remielle
 - The window resumes when DSH confirms a live update or rollback. If the update requires a restart, the web pet remains available until DSH restarts.
 - Window supports dragging (position remembered), scroll-wheel zoom, double-click drawing, right-click menu.
 - The independent window uses a private local channel for assets, state and configuration. It does not need browser login cookies; the in-page pet stays visible until the first frame loads and the window is visible.
-- Status/balance bubbles match the web pet: stacked session cards, a single toggle dot, and the same tooltips; `✓` clicks Allow once when a web client is connected. Offline approvals are not replayed.
+- The desktop pet shares the web pet’s stacked cards, balance toggle and tooltips. `✓` requires a connected web client to allow a request once. Offline approvals are never replayed.
 - Known limit: the sidebar “pending content” green-dot feed is synced only while a **web client is online**. Reminders that appear while the page is closed may be missing from the desktop bubble until the page is opened again.
 - The desktop window compensates UI size from the system scale so it matches the in-page pet.
 - Double-click drawing: artwork appears in a **desktop top-right** independent window, brush-reveal along the diagonal, then "Pleased → fade-out".

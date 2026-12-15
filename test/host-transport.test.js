@@ -41,6 +41,38 @@ test('the session bridge forwards only the current approval, never a stale or qu
   assert.deepEqual(browser.actions(), [{
     protocolVersion: 1, kind: 'session-action', sessionId, approve: true, approvalId: 'second', completed: false,
   }])
+
+  const ask = listeners.get('user-questions/request')
+  const question = id => ({ id, detail: 'private detail', intent: { kind: 'approval' } })
+  const agent = { session }
+  const current = () => observer.frames.at(-1).sessions[0]
+  await ask({ agent, questions: [question('other')] }, () => assert.equal(current().approvalId, 'second'))
+  const controller = new AbortController()
+  const answer = Promise.withResolvers()
+  let calls = 0
+  const waiting = ask({ agent, signal: controller.signal, questions: [question('cua-app-access')] }, () => {
+    calls++
+    return answer.promise
+  })
+  assert.match(current().message, /应用访问/)
+  await ask({ agent, questions: [question('cua-system-input')] }, async () => {
+    assert.match(current().message, /系统输入/)
+    assert.equal(current().approvalId, undefined)
+    assert.doesNotMatch(JSON.stringify(current()), /private detail/)
+    assert.equal((await approve('second')).status, 409)
+    await invoke(routes.get(SESSION_OPEN_ENDPOINT), 'POST', { sessionId })
+    assert.equal(browser.actions().at(-1).approve, false)
+  })
+  assert.match(current().message, /应用访问/)
+  controller.abort()
+  assert.equal(current().approvalId, 'second')
+  answer.resolve('host answer')
+  assert.equal(await waiting, 'host answer')
+  assert.equal(calls, 1)
+  await ask({ agent, questions: [question('cua-app-access')] }, () => {
+    listeners.get('session/disposed')(session)
+    assert.equal(current(), undefined)
+  })
 })
 
 test('only a browser can consume the latest offline navigation, exactly once', async (context) => {

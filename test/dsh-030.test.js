@@ -19,21 +19,49 @@ test('settings changes listen to the global loader notification on 0.3.0', () =>
   assert.equal(watched, true)
 })
 
-test('0.3.0 assistant stream updates the pet without a persisted chunk event', async (context) => {
-  const { listeners, routes, close } = startHost(context)
-  const session = { header: { id: 'streaming-030' } }
+test('0.3.0 assistant stream and reading records follow the current turn until disposal', async (context) => {
+  const sessionId = 'streaming-030'
+  const session = { header: { id: sessionId } }
+  let stream, signal
+  const { listeners, routes, close } = startHost(context, {
+    sessionStatus: { follow(abort) {
+      signal = abort
+      return new ReadableStream({ start(controller) {
+        stream = controller
+        signal.addEventListener('abort', () => controller.close())
+      } })
+    } },
+    sessionPersistence: { stat: async id => id === sessionId ? session : undefined },
+  })
+  const cards = async frame => {
+    stream.enqueue(frame)
+    await new Promise(resolve => setImmediate(resolve))
+    return (await invoke(routes.get(STATE_ENDPOINT))).body.sessions
+  }
   const checkPhase = async (type, phase) => {
     listeners.get('agent/assistant-stream')({ agent: { session }, frame: { type: 'chunk', revision: 2, chunk: { type, text: '内容' } } })
     const { body } = await invoke(routes.get(STATE_ENDPOINT))
     assert.equal(body.sessions[0].phase, phase, type)
   }
-  listeners.get('session/event')(session, { seq: 1, type: 'turn/start', data: { turn: 1 } })
+  const emit = listeners.get('session/event')
+  emit(session, { seq: 1, type: 'turn/start', data: { turn: 1 } })
   await checkPhase('reasoning-delta', 'think')
   await checkPhase('text-delta', 'streaming')
   await checkPhase('tool-call-delta', 'tool-call')
-  listeners.get('session/event')(session, { seq: 2, type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  emit(session, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await checkPhase('text-delta', 'turn-end')
+  emit(session, { seq: 3, type: 'turn/start', data: { turn: 2 } })
+  emit(session, { seq: 4, type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted' } } })
+  const state = { sessionId, completedTurn: 2, readTurn: 1, manualUnread: false, failed: false }
+  const reminders = await cards({ type: 'baseline', items: [state, { ...state, sessionId: 'missing' }] })
+  assert.deepEqual(reminders.map(card => card.phase), ['unread'])
+  const change = patch => cards({ type: 'changed', state: { ...state, ...patch } })
+  assert.deepEqual(await change({ completedTurn: 1 }), reminders)
+  assert.deepEqual(await change({ readTurn: 2 }), [])
+  assert.equal((await change({ readTurn: 2, manualUnread: true, failed: true }))[0].state, 'ERROR')
+  assert.deepEqual(await cards({ type: 'baseline', items: [] }), [])
   close()
+  assert.equal(signal.aborted, true)
   assert.equal(listeners.has('agent/assistant-stream'), false)
 })
 

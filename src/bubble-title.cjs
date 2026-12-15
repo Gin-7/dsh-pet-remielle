@@ -136,6 +136,15 @@
     return marker >= 0 ? parts.slice(marker + 1).join(' · ') : ''
   }
 
+  function unreadCopy(project, failed) {
+    return {
+      phase: failed ? 'error' : 'unread',
+      message: failed ? '任务遇到问题了，回来看看吧~' : '有未读的会话，回来看看吧~',
+      detail: [project, failed ? '需要处理' : '未读消息'].filter(Boolean).join(' · '),
+      mood: failed ? '04' : '03',
+    }
+  }
+
   function cardView(entry, derived) {
     derived = derived || {}
     return {
@@ -172,6 +181,8 @@
     // 卡片点击只会打开/切换会话，不会直接回答问题或批准计划——提示只说这个动作。
     // 已经在当前会话时连切换都没有，改成说明它就在这里。
     var where = view.current ? '（就在这儿呢~）' : '，点一下跳过去瞧瞧吧~'
+    if (view.phase === 'computer-use') return '电脑操作需要你确认' + where
+    if (view.phase === 'unread') return '会话有未读消息' + where
     if (view.planReview) {
       return (view.planSummary ? PLAN_MARKER + '：' + view.planSummary : PLAN_MARKER) + where
     }
@@ -287,6 +298,7 @@
     commitBubbleTitle: commitBubbleTitle,
     applyBubbleTitle: applyBubbleTitle,
     detailShown: detailShown,
+    unreadCopy: unreadCopy,
     planSummaryOf: planSummaryOf,
     classNameOf: classNameOf,
     tipTextOf: tipTextOf,
@@ -296,4 +308,4 @@
   if (typeof module === 'object' && module.exports && typeof window === 'undefined') {
     module.exports = global.__rm2BubbleTitle
   }
-})(typeof window !== 'undefined' ? window : globalThis)
+})(typeof window !== 'undefined' ? window : {})
