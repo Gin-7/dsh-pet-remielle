@@ -15,6 +15,7 @@
  * polls the state endpoint, or in an optional desktop floating window.
  */
 
+import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
@@ -23,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
 import { PetReducer, isSubagent } from './pet-reducer.js'
 import { PetMessageKind, PetState, createMessage } from './protocol.js'
-import { DesktopWindow, openBrowser, resolveBackend, windowsStartupFallback } from './desktop-window.js'
+import { DesktopWindow, isForegroundBrowserWindow, openBrowser, resolveBackend, windowsStartupFallback } from './desktop-window.js'
 import { electronArtifact, ensureElectronRuntime, isUsableElectronRoot, missingRuntimeFiles, runtimeCacheDir } from './electron-fetch.mjs'
 import { clearRuntime, runtimeInfo, userDataDirOf } from './runtime-info.js'
 import {
@@ -49,7 +50,7 @@ import { TURN_WATCHDOG_INTERVAL_MS, createTurnWatchdog } from './turn-watchdog.j
 
 const { compareSessions, requestSessionOf } = createRequire(import.meta.url)('./session-order.cjs')
 const { layoutConfig, layoutDefaults, unreadCopy } = createRequire(import.meta.url)('./bubble-title.cjs')
-const { DESKTOP_ORIGIN, OPEN_WEB_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
+const { DESKTOP_ORIGIN, OPEN_WEB_PATH, SESSION_OPEN_PATH, SESSION_WINDOW_PATH, isDesktopRequest, openDesktopChannel } = createRequire(import.meta.url)('./desktop-channel.cjs')
 const {
   isProcessAlive: isPetWindowPidAlive,
   lockPathOf: petWindowLockPathOf,
@@ -64,7 +65,7 @@ export const CONFIG_ENDPOINT = '/plugins/dsh-pet-remielle/config'
 export const STATE_ENDPOINT = '/plugins/dsh-pet-remielle/state'
 export const STREAM_ENDPOINT = '/plugins/dsh-pet-remielle/stream'
 export const COMPLETION_ACK_ENDPOINT = '/plugins/dsh-pet-remielle/completion/ack'
-export const SESSION_OPEN_ENDPOINT = '/plugins/dsh-pet-remielle/session/open'
+export const SESSION_OPEN_ENDPOINT = SESSION_OPEN_PATH
 export const SESSION_CURRENT_ENDPOINT = '/plugins/dsh-pet-remielle/session/current'
 export const THEME_ENDPOINT = '/plugins/dsh-pet-remielle/theme'
 export const PETS_ENDPOINT = '/plugins/dsh-pet-remielle/pets'
@@ -395,8 +396,63 @@ export function streamClientOf(reqUrl) {
   }
 }
 
+export function createBrowserHandoff({ canFocusBrowser, isRequestPending, localOrigin, now = Date.now, isForeground = isForegroundBrowserWindow }) {
+  let pending
+  let nextWindowAt = 0
+  const valid = (current) => pending === current && now() < current.expires
+    && (current.newWindow || canFocusBrowser()) && isRequestPending(current.sessionId)
+  return {
+    track({ focusId, sessionId }) {
+      pending?.hidden.resolve()
+      pending = focusId && { focusId, sessionId, expires: now() + 2500, hidden: Promise.withResolvers(), newWindow: false }
+    },
+    async handle(req, res) {
+      if (!localOnly(req, res)) return
+      if (req.method !== 'POST') return jsonResponse(res, 405, { ok: false })
+      try {
+        const { focusId, browser, verify } = await readJsonBody(req)
+        const current = pending
+        const reject = () => jsonResponse(res, 200, { ok: false })
+        if (!current || current.focusId !== focusId || current.verifying || !valid(current)) return reject()
+        if (verify === true) {
+          if ((!current.newWindow && current.browser !== 'firefox') || !localHostOk(req)
+            || req.headers.origin !== current.origin) return reject()
+          current.verifying = true
+          const ok = await isForeground(focusId, current.newWindow) && valid(current)
+          if (pending === current) pending = null
+          return jsonResponse(res, 200, { ok })
+        }
+        if (current.newWindow) return reject()
+        if (isDesktopRequest(req)) {
+          if (now() < nextWindowAt) return reject()
+          const timer = setTimeout(current.hidden.resolve, 450)
+          await current.hidden.promise
+          clearTimeout(timer)
+          if (!valid(current) || current.verifying) return reject()
+          pending = null
+          if (!current.browser) return reject()
+          nextWindowAt = now() + 12000
+          if (current.browser === 'chrome') pending = { ...current, newWindow: true, expires: nextWindowAt }
+          return jsonResponse(res, 200, { ok: true, browser: current.browser, origin: current.origin })
+        }
+        if (current.browser) return reject()
+        const origin = new URL(req.headers.origin)
+        const listener = new URL(localOrigin())
+        if (!localHostOk(req) || origin.protocol !== listener.protocol || origin.port !== listener.port
+          || !['edge', 'chrome', 'firefox'].includes(browser)) return jsonResponse(res, 403, { ok: false })
+        current.browser = browser
+        current.origin = origin.origin
+        current.hidden.resolve()
+        jsonResponse(res, 200, { ok: true })
+      } catch {
+        jsonResponse(res, 400, { ok: false })
+      }
+    },
+  }
+}
+
 export function createSessionOpenHandler({
-  notify, onUndelivered, isKnownSession, isApprovalPending, isRequestPending, desktopHost, open = openBrowser,
+  notify, onUndelivered, isKnownSession, isApprovalPending, isRequestPending, desktopHost, canFocusBrowser,
 }) {
   return async (req, res) => {
     if (!localOnly(req, res)) return
@@ -434,17 +490,12 @@ export function createSessionOpenHandler({
         // 完成卡点击：网页端需要 completed 决定是否顺带 ack
         completed: body.completed === true,
       }
-      const delivered = notify(action) > 0
-      if (!delivered && !action.approve) onUndelivered?.(action)
+      const focusId = petClick && !desktopHost && canFocusBrowser?.() ? randomBytes(8).toString('hex') : null
+      const delivered = notify(focusId ? { ...action, focusId } : action) > 0
+      if (!delivered && !action.approve) onUndelivered?.(action, petClick)
       const result = { ok: true, delivered }
-      if (petClick && desktopHost) {
-        try {
-          await open('dsh://open')
-          result.desktopOpened = true
-        } catch {
-          result.desktopOpened = false
-        }
-      }
+      if (petClick && desktopHost) result.desktopHost = true
+      if (delivered && focusId) result.focusId = focusId
       jsonResponse(res, 200, result)
     } catch (error) {
       jsonResponse(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -2081,24 +2132,34 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         }),
         'dsh-pet-remielle: completion notification acknowledgement',
       )
+      const canFocusBrowser = () => process.platform === 'win32' && hub.webSize === 1
+      const isRequestPending = (id) => settings.get().openRequestOnClick !== false
+        && visibleStates().some((entry) => requestSessionOf(entry) === id)
+      const handoff = createBrowserHandoff({ canFocusBrowser, isRequestPending, localOrigin })
+      httpCtx.effect(
+        () => registerRoute({ kind: 'exact', path: SESSION_WINDOW_PATH, handler: handoff.handle }),
+        'dsh-pet-remielle: hidden browser tab handoff',
+      )
       httpCtx.effect(
         () => registerRoute({
           kind: 'exact',
           path: SESSION_OPEN_ENDPOINT,
           handler: createSessionOpenHandler({
             desktopHost: hostService(httpCtx, 'profileContext')?.name === 'desktop',
-            isRequestPending: (id) => settings.get().openRequestOnClick !== false
-              && visibleStates().some((entry) => requestSessionOf(entry) === id),
+            canFocusBrowser, isRequestPending,
             isKnownSession: (id) => !!ctx.sessions?.get?.(id) || completionQueue.has(id)
               || visibleStates().some((entry) => entry.sessionId === id),
             isApprovalPending: (id, approvalId) => !!approvalId && visibleStates().some((entry) =>
               entry.sessionId === id && entry.approval && entry.approvalId === approvalId),
             notify: (payload) => {
+              handoff.track(payload)
               const delivered = hub.notify(payload)
               if (payload?.sessionId) dismissErrorIfNeeded(payload.sessionId)
               return delivered
             },
-            onUndelivered: (action) => pendingActions.stash(action),
+            onUndelivered: (action, petClick) => pendingActions.stash({
+              action, expires: petClick ? Date.now() + 12000 : null,
+            }),
           }),
         }),
         'dsh-pet-remielle: desktop session open/approve bridge',
@@ -2207,14 +2268,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           // 它断线重连时把暂存动作抢收吞掉。
           if (client !== 'pet') {
             const replay = pendingActions.take()
-            if (replay) {
-              try {
-                res.write(`data: ${JSON.stringify(replay)}\n\n`)
-              } catch {
-                // 客户端已断开：回滚暂存，动作留给下一个网页订阅者，
-                // 避免先 take 后 write 失败导致动作静默丢失。
-                pendingActions.stash(replay)
-              }
+            if (replay && (replay.expires === null || (Date.now() < replay.expires && isRequestPending(replay.action.sessionId)))) {
+              if (!hub.send(res, replay.action)) pendingActions.stash(replay)
             }
           }
         } }),

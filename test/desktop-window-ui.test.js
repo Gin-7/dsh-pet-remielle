@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
@@ -41,8 +42,11 @@ function loadView(context) {
       getElementById: (id) => id === 'bubbleBrand' ? template : element(),
       addEventListener() {},
     },
-    petBridge: { async openDshPage() { opened++; return true } },
-    setInterval, setTimeout, clearTimeout, addEventListener() {},
+    petBridge: {
+      async openDshPage() { opened++; return true },
+      async openPendingSession(sessionId) { posts.push(['open-pending-session', sessionId]) },
+    },
+    setInterval, setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {},
     EventSource: class { constructor(url) { this.url = url } },
     async fetch(url, options) {
       if (options.method === 'POST') posts.push([url, JSON.parse(options.body)])
@@ -70,21 +74,19 @@ test('桌面气泡按当前卡片分派点击，待机复用网页，只有审�
   const entry = { sessionId: 'work', state: 'WAITING', message: '确认操作', approval: true, approvalId: 'request' }
   const plan = { sessionId: 'plan', state: 'WAITING', planReview: true, message: '确认计划' }
   view.apply({ petId: 'pet', sessions: [plan], locked: true })
-  const press = () => view.imgEl.onpointerdown({ button: 0, screenX: 10, screenY: 10 })
-  press()
-  view.endPetDrag(true)
-  press()
-  view.dragState.moved = true
-  view.endPetDrag()
-  press()
-  view.endPetDrag()
-  view.playDraw()
-  context.mock.timers.tick(600)
+  function press({ cancelled, moved, doubleClick } = {}) {
+    view.imgEl.onpointerdown({ button: 0, screenX: 10, screenY: 10 })
+    if (moved) view.dragState.moved = true
+    view.endPetDrag(cancelled)
+    if (doubleClick) view.playDraw()
+    context.mock.timers.tick(600)
+  }
+  press({ cancelled: true })
+  press({ moved: true })
+  press({ doubleClick: true })
   assert.deepEqual(posts, [])
   press()
-  view.endPetDrag()
-  context.mock.timers.tick(600)
-  assert.deepEqual(posts.pop(), [root + '/session/open', { sessionId: 'plan', petClick: true, approve: false, completed: false }])
+  assert.deepEqual(posts.pop(), ['open-pending-session', 'plan'])
   view.apply({ petId: 'pet', sessions: [plan, entry] })
   const card = view.bubbleEls.get('work')
   assert.equal(card.action.textContent, '✓')
@@ -125,7 +127,8 @@ function startWindow(context) {
   let bounds
   const win = {
     webContents: { mainFrame, on: register, setWindowOpenHandler() {}, async executeJavaScript() {} },
-    on() {}, setAlwaysOnTop() {},
+    on: register, setAlwaysOnTop() {}, isFocused: () => true,
+    getNativeWindowHandle: () => Buffer.alloc(8),
     async loadURL(target) { mainFrame.url = target },
     show() { win.visible = win.canShow },
     isDestroyed: () => false, isVisible: () => win.visible,
@@ -134,6 +137,7 @@ function startWindow(context) {
     setContentBounds(next) { bounds = next },
   }
   const electron = {
+    shell: { openExternal: context.mock.fn() },
     app: {
       getPath: () => 'appData', setPath() {}, on() {}, commandLine: { appendSwitch() {} },
       whenReady: () => ({ then: (start) => start() }), quit: context.mock.fn(),
@@ -152,20 +156,37 @@ function startWindow(context) {
     },
     ipcMain: { on: register, handle: register },
   }
+  const launches = []
   const modules = {
-    electron, 'node:path': path, 'node:fs': {}, 'node:child_process': {},
+    electron, 'node:path': path, 'node:fs': { existsSync: () => true },
+    'node:child_process': {
+      execFile(command, args, options, done) {
+        win.onProbe?.(args, options.signal)
+        done(win.probeError, win.probe ?? '')
+      },
+      spawn(command, args) {
+        launches.push([command, ...args])
+        const child = Object.assign(new EventEmitter(), { unref() {} })
+        queueMicrotask(() => child.emit('spawn'))
+        return child
+      },
+    },
     './pet-window-paths.cjs': {
       staleFallbackDirs: () => [],
       acquireUserDataDir: () => ({ dir: 'profile' }),
     },
     './desktop-channel.cjs': {
       ...channel,
-      async requestDesktopChannel(connection, request) { requests.push(request); return { ok: true } },
+      async requestDesktopChannel(connection, request) {
+        requests.push(request)
+        return { ok: true, json: async () => win.reply ?? { ok: true, desktopHost: true } }
+      },
     },
   }
   const env = { DSH_PET_URL: url, DSH_PET_SOCKET: 'mock', DSH_PET_SOCKET_KEY: 'mock', DSH_PET_POS_X: '300', DSH_PET_POS_Y: '-100' }
+  const runtime = { env, platform: 'linux' }
   mainScript.runInNewContext({
-    require: (name) => modules[name], __dirname: '.', process: { env, platform: 'linux' },
+    require: (name) => modules[name], __dirname: '.', process: runtime,
     Request, AbortSignal, AbortController, setTimeout, clearTimeout,
   })
   const event = { senderFrame: mainFrame }
@@ -175,11 +196,11 @@ function startWindow(context) {
     contextBridge: { exposeInMainWorld(name, api) { bridges[name] = api } },
     ipcRenderer: { send: dispatch, invoke: async (...args) => dispatch(...args) },
   }) })
-  return { win, event, bridge: bridges.petBridge, cursor, requests, dispatch, quit: electron.app.quit }
+  return { win, event, bridge: bridges.petBridge, cursor, requests, dispatch, runtime, launches, quit: electron.app.quit, open: electron.shell.openExternal }
 }
 
-test('只有来源正确且窗口可见时才通过桌面通道上报一次就绪', async (context) => {
-  const { win, event, bridge, requests, dispatch, quit } = startWindow(context)
+test('桌宠只上报一次就绪，失焦取消唤起，仅找不到原窗口时允许本机换窗', async (context) => {
+  const { win, event, bridge, requests, dispatch, runtime, launches, quit, open } = startWindow(context)
   const { webPreferences } = win.options
   assert.equal(win.options.show, false)
   assert.equal(webPreferences.contextIsolation && webPreferences.sandbox, true)
@@ -187,6 +208,7 @@ test('只有来源正确且窗口可见时才通过桌面通道上报一次就�
   win.canShow = true
   event.senderFrame = { ...win.webContents.mainFrame }
   bridge.viewReady()
+  await bridge.openPendingSession('work')
   event.senderFrame = win.webContents.mainFrame
   const original = event.senderFrame.url
   event.senderFrame.url = 'about:blank'
@@ -199,6 +221,46 @@ test('只有来源正确且窗口可见时才通过桌面通道上报一次就�
   bridge.viewReady()
   bridge.viewReady()
   assert.deepEqual(requests.map(({ method, url }) => [method, url]), [['POST', channel.DESKTOP_ORIGIN + channel.READY_PATH]])
+  const stale = bridge.openPendingSession('work')
+  dispatch('blur')
+  await stale
+  assert.equal(open.mock.callCount(), 0)
+  await bridge.openPendingSession('work')
+  assert.deepEqual(await requests.at(-1).json(), { sessionId: 'work', petClick: true })
+  assert.deepEqual(open.mock.calls.map(call => [...call.arguments]), [['dsh://open']])
+  runtime.platform = 'win32'
+  Object.assign(runtime.env, { SystemRoot: 'system', ProgramFiles: 'apps' })
+  win.reply = { ok: true, delivered: true, focusId: '1234567890abcdef', browser: 'edge', origin: 'http://localhost:3080' }
+  await bridge.openPendingSession('work')
+  win.probeError = new Error('PowerShell unavailable')
+  assert.equal(await bridge.openPendingSession('work'), 'web-failed')
+  win.probeError = null
+  assert.equal(launches.length, 0)
+  win.probe = 'missing\r\n'
+  await bridge.openPendingSession('work')
+  assert.equal(requests.at(-1).url, channel.DESKTOP_ORIGIN + channel.SESSION_WINDOW_PATH)
+  assert.deepEqual(launches, [[path.join('apps', 'Microsoft/Edge/Application/msedge.exe'), '--new-window', 'http://localhost:3080/#rm2-window-1234567890abcdef']])
+  win.reply.origin = 'https://example.invalid'
+  await bridge.openPendingSession('work')
+  assert.equal(launches.length, 1)
+  Object.assign(win.reply, { browser: 'chrome', origin: 'http://localhost:3080' })
+  const probes = []
+  win.onProbe = (args, signal) => {
+    probes.push(Array.from(args.slice(6)))
+    if (args.includes('-NewWindow')) {
+      assert.equal(signal.aborted, false)
+      dispatch('blur')
+      assert.equal(signal.aborted, true)
+    }
+  }
+  await bridge.openPendingSession('work')
+  assert.deepEqual(probes, [['1234567890abcdef'], ['1234567890abcdef', '-NewWindow']])
+  assert.equal(launches.length, 2)
+  assert.equal(launches[1][0], path.join('apps', 'Google/Chrome/Application/chrome.exe'))
+  win.reply.browser = 'firefox'
+  await bridge.openPendingSession('work')
+  assert.deepEqual(launches[2], [path.join('apps', 'Mozilla Firefox/firefox.exe'), '-new-window', 'http://localhost:3080/#rm2-window-1234567890abcdef'])
+  assert.deepEqual(probes.slice(2), [['1234567890abcdef']])
   const { routes } = startHost(context)
   const response = await invoke(routes.get(DESKTOP_ENDPOINT), 'POST', undefined, { url: channel.READY_PATH })
   assert.equal(response.status, 403)

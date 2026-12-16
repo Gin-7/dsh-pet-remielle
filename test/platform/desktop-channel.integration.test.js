@@ -4,10 +4,13 @@ import { createContext, runInContext } from 'node:vm'
 import channelApi from '../../src/desktop-channel.cjs'
 import { DesktopWindow } from '../../src/desktop-window.js'
 import { setSelfUpdateHooks, updateHandler } from '../../src/self-update.js'
-import { ASSETS_PREFIX, CONFIG_ENDPOINT, createSessionOpenHandler, DESKTOP_ENDPOINT, DESKTOP_READY_TIMEOUT_MS, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT } from '../../src/index.js'
+import {
+  ASSETS_PREFIX, CONFIG_ENDPOINT, createBrowserHandoff, createSessionOpenHandler, DESKTOP_ENDPOINT,
+  DESKTOP_READY_TIMEOUT_MS, dispatchDesktopRoute, PET_VIEW_ENDPOINT, SESSION_OPEN_ENDPOINT, STATE_ENDPOINT, STREAM_ENDPOINT,
+} from '../../src/index.js'
 import { invoke, startHost } from '../helpers/host.mjs'
 
-const { DESKTOP_ORIGIN, OPEN_WEB_PATH, READY_PATH, openDesktopChannel, requestDesktopChannel, isDesktopRequest } = channelApi
+const { DESKTOP_ORIGIN, OPEN_WEB_PATH, READY_PATH, SESSION_WINDOW_PATH, openDesktopChannel, requestDesktopChannel, isDesktopRequest } = channelApi
 
 async function connect(context) {
   const config = { scale: 1 }
@@ -32,7 +35,7 @@ test('private desktop transport limits renderer actions and delivers live state 
   assert.equal((await render('/outside')).status, 404)
   assert.equal((await render(STATE_ENDPOINT, 'DELETE')).status, 404)
   assert.equal((await render(STREAM_ENDPOINT)).status, 404)
-  for (const path of [READY_PATH, OPEN_WEB_PATH, '/plugins/dsh-pet-remielle/update']) {
+  for (const path of [READY_PATH, OPEN_WEB_PATH, SESSION_WINDOW_PATH, '/plugins/dsh-pet-remielle/update']) {
     assert.equal((await render(path, 'POST')).status, 404, path)
   }
   const ready = new Request(DESKTOP_ORIGIN + READY_PATH, { method: 'POST' })
@@ -57,15 +60,24 @@ test('private desktop transport limits renderer actions and delivers live state 
   assert.deepEqual(await (await click()).json(), { ok: true, delivered: false })
   const action = await render(SESSION_OPEN_ENDPOINT, 'POST', { sessionId: 'work', approve: true, approvalId: 'pending' })
   assert.deepEqual(await action.json(), { ok: true, delivered: false })
-  const opened = []
-  const desktop = createSessionOpenHandler({
-    desktopHost: true, isRequestPending: () => true, notify: payload => { assert.equal(payload.approve, false); return 1 },
-    open: async url => { opened.push(url) },
-  })
-  host.routes.set(SESSION_OPEN_ENDPOINT, desktop)
-  assert.equal((await invoke(desktop, 'POST', petClick)).status, 403)
-  assert.deepEqual(await (await click({ url: 'https://example.invalid' })).json(), { ok: true, delivered: true, desktopOpened: true })
-  assert.deepEqual(opened, ['dsh://open'])
+  async function reconnect() {
+    const web = await host.subscribe()
+    web.emit('close')
+    return web.actions().map(entry => entry.sessionId)
+  }
+  assert.deepEqual(await reconnect(), ['work'])
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  await (await click()).json()
+  context.mock.timers.tick(12000)
+  assert.deepEqual(await reconnect(), [], '离线跳转超时后不再重放')
+  await (await click()).json()
+  config.openRequestOnClick = false
+  assert.deepEqual(await reconnect(), [], '关闭跳转后不再重放')
+  config.openRequestOnClick = true
+  await (await click()).json()
+  emit(session, { seq: 3, type: 'approval/decided', data: { id: 'pending', outcome: 'cancelled' } })
+  assert.deepEqual(await reconnect(), [], '请求结束后不再重放')
+  await checkSessionNavigation(host.routes, channel, click, petClick)
   host.close()
   const frames = (await stream.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
   assert.equal(frames[0].scale, 1)
@@ -75,6 +87,87 @@ test('private desktop transport limits renderer actions and delivers live state 
   assert.equal(frames.some(frame => frame.kind === 'session-action'), false)
   assert.equal(frames.at(-1).kind, 'plugin-gone')
 })
+
+async function checkSessionNavigation(routes, channel, click, petClick) {
+  const desktop = createSessionOpenHandler({
+    desktopHost: true, isRequestPending: () => true, notify: payload => { assert.equal(payload.approve, false); return 1 },
+  })
+  routes.set(SESSION_OPEN_ENDPOINT, desktop)
+  assert.equal((await invoke(desktop, 'POST', petClick)).status, 403)
+  assert.deepEqual(await (await click({ url: 'https://example.invalid' })).json(), { ok: true, delivered: true, desktopHost: true })
+  let navigation, replay
+  let clients = 1
+  const checks = { isRequestPending: id => id === 'work', canFocusBrowser: () => clients === 1 }
+  routes.set(SESSION_OPEN_ENDPOINT, createSessionOpenHandler({
+    ...checks,
+    notify: payload => { navigation = payload; return clients },
+    onUndelivered: payload => { replay = payload },
+  }))
+  const { focusId } = await (await click({ focusId: 'untrusted' })).json()
+  assert.match(focusId, /^[a-f0-9]{16}$/)
+  assert.equal(navigation.focusId, focusId)
+  const origin = 'http://127.0.0.1:3080'
+  let time = 0
+  const foregroundChecks = []
+  let replaceDuringCheck = false
+  let concurrentClaim
+  const transfer = createBrowserHandoff({
+    ...checks, now: () => time, localOrigin: () => origin,
+    isForeground: async (id, newWindow) => {
+      foregroundChecks.push([id, newWindow])
+      if (replaceDuringCheck) {
+        concurrentClaim = await claim()
+        transfer.track(navigation)
+      }
+      return true
+    },
+  })
+  routes.set(SESSION_WINDOW_PATH, transfer.handle)
+  const claim = async () => (await requestDesktopChannel(channel, new Request(DESKTOP_ORIGIN + SESSION_WINDOW_PATH, {
+    method: 'POST', body: JSON.stringify({ focusId }),
+  }))).json()
+  const report = (browser, id = focusId) => invoke(transfer.handle, 'POST', { browser, focusId: id }, { origin })
+  const verify = (id = focusId) => invoke(transfer.handle, 'POST', { verify: true, focusId: id }, { origin })
+  transfer.track(navigation)
+  assert.equal((await verify()).body.ok, false)
+  assert.equal((await report('chrome', 'unrelated')).body.ok, false)
+  assert.equal((await report('unknown')).status, 403)
+  const first = claim()
+  assert.equal((await report('chrome')).body.ok, true)
+  assert.deepEqual(await first, { ok: true, browser: 'chrome', origin })
+  assert.equal((await verify('wrong')).body.ok, false)
+  assert.equal((await verify()).body.ok, true)
+  assert.equal((await verify()).body.ok, false)
+  assert.deepEqual(foregroundChecks, [[focusId, true]])
+  assert.equal((await claim()).ok, false)
+  transfer.track(navigation)
+  assert.equal((await report('firefox')).body.ok, true)
+  assert.equal((await claim()).ok, false, '冷却期间禁止再次开窗')
+  assert.equal((await verify()).body.ok, true, '开窗冷却不影响 Firefox 原窗口核验')
+  transfer.track(navigation)
+  time += 13000
+  assert.equal((await report('firefox')).body.ok, false)
+  transfer.track(navigation)
+  assert.equal((await report('firefox')).body.ok, true)
+  assert.equal((await report('chrome')).body.ok, false, '重复上报不能替换原浏览器')
+  replaceDuringCheck = true
+  assert.equal((await verify()).body.ok, false, '核验期间被替换的导航失效')
+  assert.equal(concurrentClaim.ok, false, '原窗口核验中不能同时换窗')
+  replaceDuringCheck = false
+  assert.equal((await report('firefox')).body.ok, true)
+  assert.equal((await verify()).body.ok, true)
+  assert.deepEqual(foregroundChecks.at(-1), [focusId, false])
+  assert.equal((await claim()).ok, false, '已恢复 Firefox 原窗口时不再换窗')
+  transfer.track(navigation)
+  assert.equal((await report('edge')).body.ok, true)
+  clients = 2
+  assert.equal((await claim()).ok, false)
+  await (await click()).json()
+  assert.equal(navigation.focusId, undefined)
+  clients = 0
+  await (await click()).json()
+  assert.equal(replay.focusId, undefined)
+}
 
 test('桌面超时重试有上限，手动恢复后能处理意外退出，停用时取消重试', async context => {
   const windows = []

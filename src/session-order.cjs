@@ -45,31 +45,37 @@
     if (entry?.state !== 'WAITING' || !(approvalOf(entry) || planReviewOf(entry) || askOf(entry))) return null
     return targetSessionOf(entry) || null
   }
-  function createRequestClick(timers, open) {
+  function createRequestClick(view, open) {
     var target = null
     var timer = null
     function cancel() {
-      if (timer !== null) timers.clearTimeout(timer)
+      if (timer === null) return
+      view.clearTimeout(timer)
       timer = null
+      view.removeEventListener('blur', cancel)
+      view.removeEventListener('pointerdown', cancel, true)
     }
     function update(snapshot, top, currentSessionId) {
-      if (!top && Array.isArray(snapshot.sessions)) {
+      var enabled = snapshot.openRequestOnClick !== false
+      if (enabled && !top && Array.isArray(snapshot.sessions)) {
         top = orderSessions(snapshot.sessions.filter(requestSessionOf), currentSessionId)[0]
       }
-      var next = snapshot.openRequestOnClick === false ? null : requestSessionOf(top)
+      var next = enabled ? requestSessionOf(top) : null
       if (next !== target) cancel()
       target = next
     }
     function click() {
       if (!target) return false
       cancel()
-      timer = timers.setTimeout(function () {
-        timer = null
+      view.addEventListener('blur', cancel)
+      view.addEventListener('pointerdown', cancel, true)
+      timer = view.setTimeout(function () {
+        cancel()
         open(target)
       }, 500)
       return true
     }
-    return { update: update, click: click, cancel: cancel }
+    return { update, click, cancel }
   }
   function tierOf(entry) {
     if (approvalOf(entry)) return 6

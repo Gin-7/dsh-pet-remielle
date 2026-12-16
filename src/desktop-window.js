@@ -161,6 +161,17 @@ export function windowsStartupFallback(backend, code, { platform = process.platf
   return { ...backend, command }
 }
 
+export function isForegroundBrowserWindow(focusId, newWindow) {
+  if (process.platform !== 'win32' || !process.env.SystemRoot || !/^[0-9a-f]{16}$/.test(focusId)) return false
+  const powershell = resolve(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  return new Promise(done => {
+    execFile(powershell, [
+      '-NoProfile', '-NonInteractive', '-File', resolve(here, 'focus-browser.ps1'),
+      '-FocusId', focusId, '-ForegroundOnly', ...(newWindow ? ['-NewWindow'] : []),
+    ], { windowsHide: true, timeout: 2500 }, (error, stdout) => done(!error && stdout.trim() === 'foreground'))
+  })
+}
+
 export function openBrowser(url) {
   const [command, ...args] = process.platform === 'win32'
     ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url]

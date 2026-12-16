@@ -14,12 +14,12 @@
  * closing DSH tears the pet down without leaving a stray process.
  */
 
-const { app, BrowserWindow, ipcMain, protocol, screen } = require('electron')
-const { rmSync } = require('node:fs')
+const { app, BrowserWindow, ipcMain, protocol, screen, shell } = require('electron')
+const { existsSync, rmSync } = require('node:fs')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFile, execFileSync, spawn } = require('node:child_process')
 const petWindowPaths = require('./pet-window-paths.cjs')
-const { DESKTOP_ORIGIN, READY_PATH, OPEN_WEB_PATH, requestDesktopChannel } = require('./desktop-channel.cjs')
+const { DESKTOP_ORIGIN, READY_PATH, OPEN_WEB_PATH, SESSION_OPEN_PATH, SESSION_WINDOW_PATH, requestDesktopChannel } = require('./desktop-channel.cjs')
 
 const channel = { socketPath: process.env.DSH_PET_SOCKET, key: process.env.DSH_PET_SOCKET_KEY }
 delete process.env.DSH_PET_SOCKET_KEY
@@ -544,14 +544,96 @@ app.whenReady().then(() => {
     return next
   })
 
-  ipcMain.handle('open-dsh-page', async (event) => {
-    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== url) return false
+  const fromPet = (event) => !win.isDestroyed() && event.senderFrame === win.webContents.mainFrame && event.senderFrame?.url === url
+  async function openDshPage(signal = AbortSignal.timeout(5000)) {
     try {
-      const response = await requestHost(OPEN_WEB_PATH, { method: 'POST', signal: AbortSignal.timeout(5000) })
+      const response = await requestHost(OPEN_WEB_PATH, { method: 'POST', signal })
       await response.body?.cancel()
       return response.ok
     } catch {
       return false
+    }
+  }
+  ipcMain.handle('open-dsh-page', (event) => fromPet(event) && openDshPage())
+
+  const canFocus = signal => !signal.aborted && !win.isDestroyed() && win.isFocused()
+  async function postSession(endpoint, body, signal) {
+    const response = await requestHost(endpoint, { method: 'POST', signal, body: JSON.stringify(body) })
+    if (response.ok) return response.json()
+    await response.body?.cancel()
+  }
+  async function focusBrowser(focusId, signal, interaction) {
+    if (process.platform !== 'win32' || !process.env.SystemRoot) return
+    if (typeof focusId !== 'string' || !/^[0-9a-f]{16}$/.test(focusId)) return
+    const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const handle = win.getNativeWindowHandle().readBigUInt64LE().toString()
+    const probe = (cancel, ...options) => new Promise(resolve => {
+      execFile(powershell, [
+        '-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'focus-browser.ps1'),
+        handle, String(process.pid), focusId, ...options,
+      ], { windowsHide: true, signal: cancel }, (error, stdout) => resolve(error ? null : stdout.trim()))
+    })
+    const result = await probe(signal)
+    if (!canFocus(signal)) return
+    if (result === null) return 'web-failed'
+    if (result !== 'missing') return
+    const target = await postSession(SESSION_WINDOW_PATH, { focusId }, signal)
+    if (!target?.ok || !canFocus(signal)) return
+    const { browser, origin } = target
+    if (!/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(origin)) return
+    const paths = {
+      edge: 'Microsoft/Edge/Application/msedge.exe',
+      chrome: 'Google/Chrome/Application/chrome.exe',
+      firefox: 'Mozilla Firefox/firefox.exe',
+    }
+    if (!Object.hasOwn(paths, browser)) return
+    const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA]
+    const command = roots.filter(Boolean).map(root => path.join(root, paths[browser])).find(existsSync)
+    if (!command) return 'web-failed'
+    if (!canFocus(signal)) return
+    const flag = browser === 'firefox' ? '-new-window' : '--new-window'
+    const launched = await new Promise(resolve => {
+      const child = spawn(command, [flag, `${origin}/#rm2-window-${focusId}`], { stdio: 'ignore' })
+      child.once('error', () => resolve(false))
+      child.once('spawn', () => { child.unref(); resolve(true) })
+    })
+    if (!launched) return 'web-failed'
+    if (browser === 'chrome' && canFocus(interaction)) {
+      const result = await probe(AbortSignal.any([interaction, AbortSignal.timeout(6000)]), '-NewWindow')
+      if (result === null && canFocus(interaction)) return 'web-failed'
+    }
+  }
+
+  let pendingFocus
+  function cancelFocus() {
+    pendingFocus?.abort()
+    pendingFocus = null
+  }
+  win.on('blur', cancelFocus)
+  ipcMain.handle('open-pending-session', async (event, sessionId) => {
+    if (!fromPet(event) || !win.isFocused() || typeof sessionId !== 'string' || !sessionId) return
+    cancelFocus()
+    const controller = new AbortController()
+    pendingFocus = controller
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2500)])
+    try {
+      const result = await postSession(SESSION_OPEN_PATH, { sessionId, petClick: true }, signal)
+      if (!result?.ok || !canFocus(signal) || !fromPet(event)) return
+      if (result.desktopHost === true) {
+        try {
+          await shell.openExternal('dsh://open')
+        } catch {
+          return 'desktop-failed'
+        }
+      } else if (result.delivered === false) {
+        if (!await openDshPage(signal) && !signal.aborted) return 'web-failed'
+      } else if (result.delivered === true) {
+        return await focusBrowser(result.focusId, signal, controller.signal)
+      }
+    } catch (error) {
+      if (!signal.aborted) throw error
+    } finally {
+      if (pendingFocus === controller) pendingFocus = null
     }
   })
 
@@ -651,8 +733,7 @@ app.whenReady().then(() => {
   win.webContents.on('console-message', (_e, level, msg) => console.log('[pet-console]', level, String(msg).slice(0, 160)))
   let shown = false
   ipcMain.on('pet-view-ready', (event) => {
-    if (shown || win.isDestroyed()) return
-    if (event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== url) return
+    if (shown || !fromPet(event)) return
     win.show()
     if (!win.isVisible()) return
     shown = true
@@ -673,6 +754,7 @@ app.whenReady().then(() => {
     if (!quitting && process.connected) process.send({ type: 'pet-window-closed' }, () => {})
   })
   win.on('closed', () => {
+    cancelFocus()
     stopHitTimer()
     app.quit()
   })

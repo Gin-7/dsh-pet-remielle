@@ -154,6 +154,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   const document = {
     body,
     head,
+    title: 'DSH',
     documentElement: element('html'),
     get visibilityState() { return visibilityState },
     hasFocus: () => focused,
@@ -167,6 +168,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
       documentListeners.set(name, (documentListeners.get(name) ?? []).filter((entry) => entry !== listener))
     },
     querySelector(sel) {
+      if (sel === 'title') return titleNode
       return sel === '[data-conversation-session]' ? conversationFrame : sel === '[data-approval-key]' ? approvalPanel : null
     },
     querySelectorAll(sel) {
@@ -177,6 +179,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
       return sel === '[data-approval-key]' ? loosePanels : []
     },
   }
+  const titleNode = {}
   class EventSourceStub {
     constructor() { stream = this }
     close() {}
@@ -191,6 +194,12 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     sendBeacon: (url, blob) => { beacons.push({ url, body: String(blob?.parts?.[0] ?? '') }); return true },
   }
   const window = {
+    document,
+    MutationObserver: class {
+      constructor(listener) { this.listener = listener }
+      observe(node) { this.node = node; node.update = this.listener }
+      disconnect() { if (this.node) this.node.update = null }
+    },
     __ModuleLoader__: { load(entry) { window.factory = entry.factory } },
     innerWidth: 1280,
     innerHeight: 800,
