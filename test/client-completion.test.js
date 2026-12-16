@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { statusCopyLibrary } from '../src/status-copy.js'
 import { CLIENT_CORE, base, createHarness } from './helpers/client-harness.mjs'
 
@@ -46,7 +47,7 @@ test('完成卡等工作区选中目标才确认，已读后只保留未过期�
   assert.deepEqual(acknowledgements(harness), ['done'], '重复快照不得重复发送未完成的确认')
 })
 
-test('自动已读要求前台对话可见，兼容全局面板、桌面模式和无 layout 的旧宿主', () => {
+test('自动已读和换窗关页要求前台对话可见，兼容全局面板、桌面模式和无 layout 的旧宿主', async () => {
   const harness = createHarness('done', true, [], true)
   harness.setPanelActive(true)
   harness.send({ ...base, sessions: [completed] })
@@ -72,7 +73,104 @@ test('自动已读要求前台对话可见，兼容全局面板、桌面模式�
   assert.deepEqual(legacy.opened, ['next'])
   assert.deepEqual(acknowledgements(legacy), ['done', 'next'])
   assert.deepEqual(legacy.allowClicks, [])
+  await checkWindowHandoff()
 })
+
+async function checkWindowHandoff() {
+  const navigation = { kind: 'session-action', sessionId: 'work', focusId: '1234567890abcdef' }
+  const snapshot = { ...base, sessions: [{ sessionId: 'work', state: 'WAITING', approval: true }] }
+  const source = createHarness()
+  const page = source.window.document
+  source.send(snapshot)
+  source.send(navigation)
+  assert.equal(page.title, 'DSH [DSH-1234567890abcdef]')
+  page.title = '新的会话'
+  page.querySelector('title').update()
+  source.setFocus(true)
+  assert.equal(page.title, '新的会话')
+  source.send(navigation)
+  source.flushTitleTimers()
+  assert.equal(page.title, '新的会话')
+  assert.equal(page.querySelector('title').update, null)
+
+  const peers = new Set()
+  class Channel {
+    constructor(name) { this.name = name; peers.add(this) }
+    postMessage(data) {
+      for (const peer of peers) if (peer !== this && peer.name === this.name) peer.onmessage?.({ data })
+    }
+    close() { peers.delete(this) }
+  }
+  let closed = 0
+  function hidePage(client, agent) {
+    client.navigator.userAgent = agent
+    client.window.BroadcastChannel = Channel
+    client.window.history = { length: 1 }
+    client.window.close = () => { closed++ }
+    client.setFocus(false)
+    client.setVisibility('hidden')
+    client.send(snapshot)
+    client.send(navigation)
+  }
+  function openWindow(focused) {
+    const target = createHarness()
+    target.window.BroadcastChannel = Channel
+    target.window.location = { hash: '#rm2-window-' + navigation.focusId, pathname: '/', search: '' }
+    target.window.history = { replaceState() {} }
+    const frame = target.window.document.querySelector('[data-conversation-session]')
+    frame.getClientRects = () => [{}]
+    frame.closest = () => null
+    target.setFocus(focused)
+    target.send(snapshot)
+    return target
+  }
+  hidePage(source, 'Chrome/151')
+  const target = openWindow(false)
+  assert.equal(target.window.document.title, 'DSH [DSH-new-1234567890abcdef]')
+  assert.deepEqual(target.opened, [])
+  assert.equal(closed, 0)
+  target.setFocus(true)
+  assert.equal(closed, 0, '网页报告焦点后仍需等待 Windows 前台确认')
+  assert.deepEqual(JSON.parse(target.fetches.find(entry => entry.url.endsWith('/session/window')).options.body),
+    { focusId: navigation.focusId, verify: true })
+  await setImmediate()
+  assert.equal(target.window.document.title, 'DSH')
+  assert.deepEqual(target.opened, ['work'])
+  assert.equal(closed, 1)
+  assert.equal(peers.size, 0)
+  source.send(navigation)
+  const interrupted = openWindow(true)
+  interrupted.setFocus(false)
+  await setImmediate()
+  assert.equal(closed, 1, '前台复核期间切走要保留旧页')
+  assert.equal(interrupted.window.document.title, 'DSH')
+  source.setVisibility('visible')
+  assert.equal(peers.size, 0)
+  assert.deepEqual(target.allowClicks, [])
+
+  const firefox = createHarness()
+  const query = firefox.window.document.querySelectorAll
+  firefox.window.document.querySelectorAll = selector => selector.includes('textarea') ? [{ value: '草稿' }] : query(selector)
+  hidePage(firefox, 'Firefox/162')
+  firefox.setVisibility('visible')
+  firefox.setVisibility('hidden')
+  await setImmediate()
+  firefox.setVisibility('visible')
+  firefox.setFocus(true)
+  assert.deepEqual(firefox.opened, [], '核验期间再次隐藏后手动返回不能补跳')
+  hidePage(firefox, 'Firefox/162')
+  firefox.setVisibility('visible')
+  assert.deepEqual(firefox.opened, [], '仅恢复可见不能切走草稿')
+  await setImmediate()
+  assert.deepEqual(firefox.opened, ['work'], 'Firefox 恢复原窗口时可能没有网页 focus 事件')
+  firefox.setFocus(true)
+  assert.deepEqual(firefox.opened, ['work'], '迟到的 focus 不重复跳转')
+  assert.deepEqual(firefox.allowClicks, [])
+  hidePage(firefox, 'Firefox/162')
+  assert.deepEqual(openWindow(true).opened, ['work'])
+  assert.equal(closed, 1, '新窗口打开后有草稿的旧页仍需保留')
+  assert.equal(peers.size, 0)
+}
 
 test('侧栏补卡保留普通和 fork 会话，过滤子代理、运行中和重复提醒，标题不泄露原文', () => {
   const rows = {
@@ -142,6 +240,11 @@ test('单击桌宠和审批正文只跳转，勾选后等切换成功再允许�
   const pet = harness.elements.find(node => node.alt === '桌宠').parentNode
   const question = { sessionId: 'ask', state: 'WAITING', ask: true, phase: 'computer-use' }
   harness.send({ ...base, sessions: [question, pending] })
+  harness.click(pet)
+  harness.setFocus(false)
+  harness.flushTitleTimers()
+  assert.deepEqual(harness.opened, [], '单击等待期间切走不能再跳转')
+  harness.setFocus(true)
   harness.click(pet)
   harness.flushTitleTimers()
   assert.deepEqual(harness.opened, ['desk'])
@@ -245,7 +348,7 @@ test('官方审批只回答当前可答请求一次，失败不重放，无接�
   harness.panel.getAttribute = (name) => name === 'data-approval-key' ? 'panel-one' : null
   const snapshot = { ...base, desktopActive: true, sessions: [{ ...pending, approvalCallId: 'tool-A' }] }
   async function settle() {
-    await new Promise(resolve => setImmediate(resolve))
+    await setImmediate()
     harness.flushTitleTimers()
   }
   await harness.pollState(200, { ...snapshot, sessions: [{ ...pending, approvalId: 'two' }] })

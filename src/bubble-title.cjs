@@ -320,15 +320,56 @@
     return false
   }
 
+  function createBubbleIdle(clock, stack, single, onChange) {
+    var collapsed = false
+    var delay = 0
+    var timer = null
+    function visible() {
+      return stack.style.display !== 'none' || single.style.display !== 'none'
+    }
+    function setCollapsed(next) {
+      if (collapsed === next) return
+      collapsed = next
+      stack.classList.toggle('bubble-collapsed', next)
+      single.classList.toggle('bubble-collapsed', next)
+      onChange(next)
+    }
+    function cancel() {
+      if (timer !== null) clock.clearTimeout(timer)
+      timer = null
+    }
+    function arm() {
+      if (!delay || collapsed || timer !== null) return
+      timer = clock.setTimeout(function () {
+        timer = null
+        if (visible()) setCollapsed(true)
+      }, delay)
+    }
+    function sync(snapshot, shown) {
+      if (!shown) return cancel()
+      var next = idleMsOf(snapshot.bubbleIdleSec)
+      if (delay !== next) cancel()
+      delay = next
+      if (delay && !bubbleNeedsEye(snapshot)) return arm()
+      cancel()
+      setCollapsed(false)
+    }
+    function expand() {
+      if (!collapsed || !visible()) return false
+      setCollapsed(false)
+      arm()
+      return true
+    }
+    return { sync, expand, cancel, get collapsed() { return collapsed } }
+  }
+
   global.__rm2BubbleTitle = {
     BUBBLE_TITLE_MS: BUBBLE_TITLE_MS,
     layoutDefaults: layoutDefaults,
     layoutConfig: layoutConfig,
     createBubbleLayout: createBubbleLayout,
     setStackEdge: setStackEdge,
-    normalizeIdleSec: normalizeIdleSec,
-    idleMsOf: idleMsOf,
-    bubbleNeedsEye: bubbleNeedsEye,
+    createBubbleIdle: createBubbleIdle,
     clearBubbleTitleTimer: clearBubbleTitleTimer,
     commitBubbleTitle: commitBubbleTitle,
     applyBubbleTitle: applyBubbleTitle,

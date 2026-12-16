@@ -300,7 +300,7 @@
   }
   function showPetTip(anchor, isRefresh) {
     var text = anchor && anchor.dataset ? anchor.dataset.rm2Tip : ''
-    if (!text || bubbleCollapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
+    if (!text || bubbleIdle.collapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
     // 5s 轮询刷新时若鼠标已离开锚点（透明窗 click-through 漏派 mouseleave），立刻收起而不续命。
     if (isRefresh && !petTipTransient && typeof anchor.matches === 'function') {
       try { if (!anchor.matches(':hover')) { hidePetTip(); return } } catch (e) { /* stub/unsupported */ }
@@ -328,7 +328,7 @@
     if (window.petBridge && window.petBridge.getWorkArea) {
       window.petBridge.getWorkArea().then(function (wa) {
         if (petTipAnchor !== anchor || !petTip || petTip.style.display === 'none') return
-        if (bubbleCollapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
+        if (bubbleIdle.collapsed || !__tip.isAnchorVisible(anchor)) { hidePetTip(); return }
         var L = Number(wa && wa.left)
         var T = Number(wa && wa.top)
         var R = Number(wa && wa.right)
@@ -366,6 +366,10 @@
     function (timer) { window.clearTimeout(timer) },
   )
   var bubbleLayout = __bubbleTitle.createBubbleLayout(window, fitBubble)
+  var bubbleIdle = __bubbleTitle.createBubbleIdle(window, bubbleStack, bubbleEl, function (collapsed) {
+    if (collapsed) hidePetTip()
+    reportHitRects()
+  })
   var frontCard = null
   var bubbleArea = null
   var areaRequest = 0
@@ -485,7 +489,7 @@
       rects.push({ x: r.left - 4, y: r.top - 4, w: r.width + 8, h: r.height + 8 })
     }
     add(imgEl)
-    if (!bubbleCollapsed) {
+    if (!bubbleIdle.collapsed) {
       add(bubbleStack)
       add(bubbleEl)
     }
@@ -818,8 +822,7 @@
     imgEl.style.cursor = lockedNow ? 'default' : dragState ? 'grabbing' : 'grab'
   }
   function clickPet() {
-    if (bubbleCollapsed && (bubbleStack.style.display !== 'none' || bubbleEl.style.display !== 'none')) { expandBubble(); return }
-    if (requestClick.click()) return
+    if (bubbleIdle.expand() || requestClick.click()) return
     var moods = ['01', '02', '03', '04', '05', '06']
     var current = lastSnapshot ? (lastSnapshot.mood || '06') : '06'
     var pick = moods.filter(function (m) { return m !== current })
@@ -882,12 +885,11 @@
   var approvalOf = __order.approvalOf
   var planReviewOf = __order.planReviewOf
   var requestClick = __order.createRequestClick(window, function (sessionId) {
-    requestSessionOpen(sessionId, false, { petClick: true })
+    window.petBridge.openPendingSession(sessionId).then(function (result) {
+      if (result === 'desktop-failed') showToast('无法唤起 DSH Desktop，请手动切回窗口。')
+      if (result === 'web-failed') showToast('无法唤起 DSH 网页，请手动切回浏览器。')
+    }).catch(function () { showToast('无法打开待处理会话，请稍后再试。') })
   })
-  document.addEventListener('pointerdown', requestClick.cancel, true)
-  function orderSessions(sessions) {
-    return __order.orderSessions(sessions, currentSessionId)
-  }
   // --- 打开 DSH 失败时的气泡内提示 ---
   var toastEl = null
   var toastMsg = null
@@ -949,12 +951,12 @@
     }).catch(function () { showToast() })
   }
   // 点击整张气泡卡：经宿主广播 session-action(approve=false)，由网页客户端跳转到该对话。
-  function requestSessionOpen(sessionId, completed, { approve, approvalId, petClick } = {}) {
+  function requestSessionOpen(sessionId, completed, approve, approvalId) {
     if (!sessionId) return
     fetch(SESSION_OPEN_ENDPOINT, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: sessionId, approve: approve === true, completed: completed === true, approvalId, petClick }),
+      body: JSON.stringify({ sessionId: sessionId, approve: approve === true, completed: completed === true, approvalId: approvalId }),
     })
       .then(function (r) { return r.ok ? r.json() : null })
       .catch(function () { return null })
@@ -965,8 +967,7 @@
         }
         // delivered=false：没有网页客户端在线——请宿主把浏览器拉到前台兜底
         // （动作已由宿主暂存，网页端 SSE 握手后会重放并直达该对话）。
-        if (data?.desktopOpened === false) showToast('无法唤起 DSH Desktop，请手动切回窗口。')
-        else if (data && !data.desktopOpened && data.delivered === false) openDshPage()
+        if (data && data.delivered === false) openDshPage()
       })
   }
   // 与网页端一致：去重 + 有限退避重试，网络抖动时绿点不至于消不掉
@@ -1058,7 +1059,7 @@
       if (!el.canApprove) return activate(event)
       event.preventDefault()
       event.stopPropagation()
-      requestSessionOpen(el.targetSessionId, false, { approve: true, approvalId: el.approvalId })
+      requestSessionOpen(el.targetSessionId, false, true, el.approvalId)
     })
     node.addEventListener('pointerdown', function (event) { event.stopPropagation() })
     node.addEventListener('click', activate)
@@ -1121,76 +1122,6 @@
       attention: attention,
     })
   }
-  // ---- 空闲自动收起 / 单击展开（与网页端同构）----
-  var bubbleIdleMs = 60000
-  var bubbleIdleSec = 60
-  var bubbleCollapsed = false
-  var bubbleIdleTimer = 0
-
-  // 与网页端共用同一份判定（src/bubble-title.cjs），避免两端各写一份后漂移。
-  var bubbleNeedsEye = __bubbleTitle.bubbleNeedsEye
-
-  function setBubbleCollapsed(collapsed) {
-    if (bubbleCollapsed === collapsed) return
-    bubbleCollapsed = collapsed
-    if (collapsed) hidePetTip()
-    // 状态牌叠与用量单气泡共用同一份收起状态（与网页端同构）
-    for (const node of [bubbleStack, bubbleEl]) {
-      if (collapsed) node.classList.add('bubble-collapsed')
-      else node.classList.remove('bubble-collapsed')
-    }
-    reportHitRects()
-  }
-
-  function clearBubbleIdleTimer() {
-    if (!bubbleIdleTimer) return
-    clearTimeout(bubbleIdleTimer)
-    bubbleIdleTimer = 0
-  }
-
-  function armBubbleIdleTimer(restart) {
-    if (bubbleCollapsed) return
-    if (bubbleIdleTimer && restart !== true) return
-    clearBubbleIdleTimer()
-    bubbleIdleTimer = setTimeout(function () {
-      bubbleIdleTimer = 0
-      // 用量页时牌叠是 display:none，但单气泡可见——按当前可见的气泡判断
-      var stackHidden = bubbleStack.style.display === 'none'
-      var singleHidden = !bubbleEl || bubbleEl.style.display === 'none'
-      if (stackHidden && singleHidden) return
-      setBubbleCollapsed(true)
-    }, bubbleIdleMs)
-  }
-
-  function expandBubble() {
-    clearBubbleIdleTimer()
-    setBubbleCollapsed(false)
-    armBubbleIdleTimer(true)
-  }
-
-  function syncBubbleIdle(snapshot, visible) {
-    // 秒数来自设置：0 = 常驻（永不收起）；旧宿主缺字段时回落到 60s
-    // 共享口径：0 与 120 都归为常驻，5–115 为秒数，非法值回落 60
-    bubbleIdleSec = __bubbleTitle.normalizeIdleSec(snapshot.bubbleIdleSec)
-    bubbleIdleMs = __bubbleTitle.idleMsOf(bubbleIdleSec)
-    if (!visible) {
-      // 气泡暂时不可见：只停计时，不要顺手展开（否则下次可见时会自己冒出来）
-      clearBubbleIdleTimer()
-      return
-    }
-    if (bubbleIdleSec === 0) {
-      clearBubbleIdleTimer()
-      if (bubbleCollapsed) setBubbleCollapsed(false)
-      return
-    }
-    if (bubbleNeedsEye(snapshot)) {
-      clearBubbleIdleTimer()
-      if (bubbleCollapsed) setBubbleCollapsed(false)
-      return
-    }
-    armBubbleIdleTimer(false)
-  }
-
   function updateBubbles(snapshot) {
     if (!snapshot) return
     var sessions = Array.isArray(snapshot.sessions)
@@ -1217,7 +1148,7 @@
         idlePlaceholder: true,
       }]
     }
-    var ordered = orderSessions(sessions)
+    var ordered = __order.orderSessions(sessions, currentSessionId)
     var topEntry = ordered[0]
     if (topEntry && topEntry.mood) snapshot.mood = topEntry.mood
     // 桌面窗只负责展示完成提醒，不代替浏览器标签页判断“是否正在查看”。
@@ -1267,7 +1198,7 @@
     __bubbleTitle.setStackEdge(bubbleStack, bubbleEls.get(BUBBLE_BACKBOARD_ID)?.node)
     if (frontCard && bubbleDots.parentNode !== frontCard) frontCard.appendChild(bubbleDots)
     bubbleStack.style.display = snapshot.bubble !== false && count > 0 ? 'flex' : 'none'
-    syncBubbleIdle(snapshot, snapshot.bubble !== false && count > 0)
+    bubbleIdle.sync(snapshot, snapshot.bubble !== false && count > 0)
     return topEntry
   }
 
@@ -1411,6 +1342,7 @@
     // 否则透明窗会在原区域继续拦截桌面点击（菜单开着时还会卡死 forceInteractive）
     if (snapshot.enabled === false || snapshot.hidden === true || snapshot.petId == null) {
       requestClick.cancel()
+      bubbleIdle.cancel()
       bubbleLayout.reset()
       imgEl.style.display = 'none'
       bubbleEl.style.display = 'none'
@@ -1426,10 +1358,8 @@
     // 翻页逻辑：双开时 currentBubblePage 决定显示哪个子项；单开时强制显示开启的子项
     var statusOn = snapshot.showBubble !== false && snapshot.showBubbleStatus !== false
     var usageOn = snapshot.showBubble !== false && snapshot.showBubbleUsage === true
-    var bothOn = statusOn && usageOn
-    var anyOn = statusOn || usageOn
     // 气泡从无到有时回到状态页
-    var bubbleEnabled = snapshot.showBubble !== false && anyOn
+    var bubbleEnabled = statusOn || usageOn
     if (bubbleEnabled && !prevBubbleVisible && currentBubblePage !== 0) {
       currentBubblePage = 0
       balanceFrame = null
@@ -1454,30 +1384,26 @@
     var bubblePointer = snapshot.showBubble !== false ? 'auto' : 'none'
     bubbleEl.style.pointerEvents = bubblePointer
     bubbleStack.style.pointerEvents = bubblePointer
-    bubbleDots.style.display = bothOn ? '' : 'none'
+    bubbleDots.style.display = statusOn && usageOn ? '' : 'none'
     syncDotTip()
-    var cur = currentBubblePage
-    var show = anyOn && (cur === 0 ? statusOn : usageOn)
     var topEntry
-    if (cur === 0) {
-      show = show && statusOn
-      bubbleStack.style.display = show ? 'flex' : 'none'
-      if (show) topEntry = updateBubbles(snapshot)
+    if (currentBubblePage === 0) {
+      bubbleStack.style.display = statusOn ? 'flex' : 'none'
+      if (statusOn) topEntry = updateBubbles(snapshot)
       else if (petTipAnchor) hidePetTip()
       bubbleEl.style.display = 'none'
       bubbleEl.classList.remove('rm2-bubble-balance')
       titleEl.textContent = ''
       detailEl.textContent = ''
-    } else if (cur === 1) {
+    } else if (currentBubblePage === 1) {
       bubbleStack.style.display = 'none'
       if (petTipAnchor && petTipAnchor !== bubbleDot) hidePetTip()
       if (bubbleDots.parentNode !== bubbleEl) bubbleEl.appendChild(bubbleDots)
       bubbleEl.classList.add('rm2-bubble-balance')
-      show = show && !!balanceFrame && balanceFrame.kind === 'balance'
       bubbleEl.style.display = usageOn ? 'flex' : 'none'
       // 用量页可见时同样参与空闲收起（与状态牌叠共用收起源）
-      syncBubbleIdle(snapshot, usageOn)
-      if (show) {
+      bubbleIdle.sync(snapshot, usageOn)
+      if (usageOn && balanceFrame?.kind === 'balance') {
         titleEl.textContent = (balanceFrame.label || 'DeepSeek 余额') + '  ' + (balanceFrame.amount || '--')
         titleEl.style.color = ''
         detailEl.textContent = ''

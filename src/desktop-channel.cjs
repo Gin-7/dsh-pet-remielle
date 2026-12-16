@@ -10,6 +10,8 @@ const DESKTOP_ORIGIN = 'remielle-pet://app'
 const PREFIX = '/plugins/dsh-pet-remielle'
 const READY_PATH = `${PREFIX}/desktop/ready`
 const OPEN_WEB_PATH = `${PREFIX}/desktop/open-web`
+const SESSION_OPEN_PATH = `${PREFIX}/session/open`
+const SESSION_WINDOW_PATH = `${PREFIX}/session/window`
 const CHANNEL_HEADER = 'x-remielle-window'
 const localRequests = new WeakSet()
 const readPaths = new Set([
@@ -26,7 +28,7 @@ function desktopRequestAllowed(method, path, renderer = false) {
   }
   if (method === 'PATCH') return endpoint === '/config'
   return method === 'POST' && (endpoint === '/session/open' || endpoint === '/completion/ack'
-    || (!renderer && (path === READY_PATH || path === OPEN_WEB_PATH)))
+    || (!renderer && (path === READY_PATH || path === OPEN_WEB_PATH || path === SESSION_WINDOW_PATH)))
 }
 
 function openDesktopChannel(handle, logger) {
@@ -99,6 +101,6 @@ function requestDesktopChannel(channel, incoming, { renderer = false } = {}) {
 }
 
 module.exports = {
-  DESKTOP_ORIGIN, READY_PATH, OPEN_WEB_PATH, openDesktopChannel, requestDesktopChannel,
+  DESKTOP_ORIGIN, READY_PATH, OPEN_WEB_PATH, SESSION_OPEN_PATH, SESSION_WINDOW_PATH, openDesktopChannel, requestDesktopChannel,
   isDesktopRequest: (incoming) => localRequests.has(incoming),
 }

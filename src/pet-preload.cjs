@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('petBridge', {
   menuRestore: () => ipcRenderer.invoke('menu-restore'),
   // 无网页在线时点击卡片：请主进程用系统浏览器打开 DSH 网页端（URL 由主进程决定）
   openDshPage: () => ipcRenderer.invoke('open-dsh-page'),
+  openPendingSession: (sessionId) => ipcRenderer.invoke('open-pending-session', sessionId),
   // 绘画作品：独立窗口显示在桌面右上角（不遮气泡）
   artworkOpen: (w, h) => ipcRenderer.send('artwork-open', Number(w) || 240, Number(h) || 240),
   artworkSet: (dataUrl) => ipcRenderer.send('artwork-set', String(dataUrl)),

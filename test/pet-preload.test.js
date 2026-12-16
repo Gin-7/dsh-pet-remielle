@@ -27,12 +27,13 @@ test('沙箱只暴露受限的 petBridge，就绪和打开网页都不能夹带�
   assert.deepEqual(Object.keys(bridge).sort(), [
     'artworkClear', 'artworkClose', 'artworkFade', 'artworkOpen', 'artworkSet',
     'dragEnd', 'dragMove', 'dragStart', 'getInitialPosition', 'getPosition', 'getWorkArea',
-    'menuExpand', 'menuRestore', 'onClickThroughChanged', 'openDshPage', 'resetPosition',
+    'menuExpand', 'menuRestore', 'onClickThroughChanged', 'openDshPage', 'openPendingSession', 'resetPosition',
     'setClickThrough', 'setForceInteractive', 'setHitRects', 'viewReady',
   ])
   bridge.viewReady('https://other.test')
   assert.equal(await bridge.openDshPage('https://other.test'), true)
-  assert.deepEqual(calls, [['send', 'pet-view-ready'], ['invoke', 'open-dsh-page']])
+  await bridge.openPendingSession('work', 'https://other.test')
+  assert.deepEqual(calls, [['send', 'pet-view-ready'], ['invoke', 'open-dsh-page'], ['invoke', 'open-pending-session', 'work']])
 })
 
 test('点击穿透双向只传布尔状态，隔离原生 IPC 事件并支持退订', () => {
