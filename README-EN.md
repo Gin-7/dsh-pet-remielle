@@ -29,7 +29,7 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Status bubble | Adaptive two-layer deck on both the in-page pet and the desktop window: top status card + `+N` summary backboard; message + detail (project · completed x/y · phase) |
 | Session actions | Click a card, `?`, or `!` to open its session. When no web client is connected, the desktop card opens DSH in your system browser |
 | Tool approvals | `✓` allows the current request once through the DSH approval API or the native panel on older hosts. Check the session if the request changes or the answer fails |
-| Computer Use | Application access and system input requests open the session for review. Only the DSH panel lets you grant or deny access |
+| Computer Use | The pet alerts you to the first-use notice (DSH 0.3.0-rc.3 and later), app access requests and system input requests. Click the pet to open the session, then acknowledge the notice or review permissions in DSH |
 | Unread reminders | Hosts with `sessionStatus` synchronize web and desktop reminders. A green dot marks completed or stopped background turns. Stopped turns show a neutral unread message. A pink ring marks errors. Older hosts keep local completion reminders |
 | Read and unread marks | DSH acknowledges a session after its contents load in the focused tab. Manual unread marks persist until you reopen the session or mark it read |
 | Balance | With both status and usage on, the left dot or a wheel on the bubble switches to the balance page (60s auto-refresh, rolling-number animation, stale fallback on network blips); stays on the current page, no auto-return |

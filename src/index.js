@@ -1285,6 +1285,30 @@ function followSessionReading(scope, accept, logger) {
   follow()
 }
 
+const CUA_FIRST_USE_INTRO = 'DeepSeek Harness can now operate desktop apps for you. '
+const CUA_MAC_PERMISSIONS = 'Computer use needs the Accessibility and Screen Recording permissions. Open Plugin settings and grant them before you start. '
+const CUA_FIRST_USE_BODY = 'You will be asked to approve any app before the agent accesses it, '
+  + 'actions run in the background whenever possible without taking over your mouse or keyboard unless you allow it, '
+  + 'and pressing Stop in the conversation stops all operations. '
+  + 'In Plugins → Computer use, you can turn this feature on or off and configure app permissions and preferences.'
+const CUA_FIRST_USE_DETAILS = new Set([
+  CUA_FIRST_USE_INTRO + CUA_FIRST_USE_BODY,
+  CUA_FIRST_USE_INTRO + CUA_MAC_PERMISSIONS + CUA_FIRST_USE_BODY,
+])
+
+function computerRequestMessage(item) {
+  if (item?.intent?.kind === 'approval') {
+    if (item.id === 'cua-app-access') return '等待应用访问授权'
+    if (item.id === 'cua-system-input') return '等待系统输入授权'
+  }
+  if (item?.id === 'cua-first-use' && item.intent === undefined && item.multiSelect !== true
+    && item.question === 'New feature: computer use'
+    && CUA_FIRST_USE_DETAILS.has(item.detail)
+    && item.options?.length === 1 && item.options[0]?.label === 'Got it') {
+    return '请确认电脑操作首次使用说明'
+  }
+}
+
 function mount(ctx, config = {}, eventCtx = ctx) {
   const logger = ctx.logger ?? console
   const settings = createSettingsScope(ctx, config, eventCtx)
@@ -1611,15 +1635,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     try { hub.broadcast() } catch { logger.warn?.('电脑操作提醒刷新失败') }
   }
   const offQuestions = eventCtx.on('user-questions/request', async (request, next) => {
-    const item = request.questions?.length === 1 && request.questions[0]
+    const message = request.questions?.length === 1 && computerRequestMessage(request.questions[0])
     const session = request.agent?.session
     const sessionId = completionSessionIdOf(session)
-    if (!sessionId || request.signal?.aborted || item?.intent?.kind !== 'approval'
-      || (item.id !== 'cua-app-access' && item.id !== 'cua-system-input')) return next()
-    const reminder = {
-      sessionId, subagent: isSubagent(session), updatedAt: Date.now(),
-      message: item.id === 'cua-app-access' ? '等待应用访问授权' : '等待系统输入授权',
-    }
+    if (!message || !sessionId || request.signal?.aborted) return next()
+    const reminder = { sessionId, subagent: isSubagent(session), updatedAt: Date.now(), message }
     const remove = () => {
       if (!computerRequests.delete(reminder)) return
       watchdog.feed(sessionId)
