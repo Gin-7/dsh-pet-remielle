@@ -45,7 +45,6 @@ test('审批、计划、提问、完成和错误依次置顶，非审批操作�
   assert.equal(failure.removed, true, '已查看的错误应立即撤下')
   harness.flushTitleTimers()
   assert.deepEqual(harness.opened, ['plan', 'ask', 'done', 'error'])
-  assert.deepEqual(harness.allowClicks, [])
 })
 
 test('同级前两名交替刷新时复用顶卡，第三个会话或审批仍可接管', () => {
@@ -69,7 +68,7 @@ test('同级前两名交替刷新时复用顶卡，第三个会话或审批仍�
 })
 
 test('背板只显示数量，提示和跳转目标同步切换，工作区选中后提升对应卡片', () => {
-  const harness = createHarness('first', true, { second: { id: 'second', title: '第二个对话' } }, true)
+  const harness = createHarness('first', true, { second: { id: 'second', title: '第二个对话' } })
   const first = working('first', 30)
   const second = { ...working('second', 20), project: 'demo' }
   const third = { ...working('third', 10), title: '第三个对话' }

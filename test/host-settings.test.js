@@ -41,24 +41,8 @@ test('配置默认值和可写字段与 schema 同步，宠物注册表隔离且
   assert.deepEqual(Object.keys(visible).sort(), writable.filter((name) => name !== 'platformToken'))
 })
 
-test('注册式配置解包当前与前次值，兼容旧版更新和作用域释放', async () => {
+test('宿主配置解包 volatile 字段，更新时使用插件名，并在卸载时释放作用域', async () => {
   const current = Config({ usageMode: 'token', pets: [{ id: 'pet', name: '测试宠物', enabled: true }] })
-  const previous = Config({})
-  let notify
-  const forms = {
-    register(name, schema) {
-      assert.equal(name, 'dsh-pet-remielle')
-      assert.equal(schema, Config)
-      return { get: () => current, watch(listener) { notify = listener } }
-    },
-  }
-  const registered = createSettingsScope({ settings: forms })
-  assert.equal(registered.get().pets[0].name, '测试宠物')
-  let change
-  registered.watch((next, prev) => { change = [next.usageMode, prev.usageMode, next.desktopMode] })
-  notify(current, previous)
-  assert.deepEqual(change, ['token', 'ledger', false])
-
   const owner = {}
   const updates = []
   let dispose
@@ -72,13 +56,14 @@ test('注册式配置解包当前与前次值，兼容旧版更新和作用域�
     },
     update(...args) { updates.push(args) },
   }
-  const legacy = createSettingsScope({
+  const scope = createSettingsScope({
     get: (name) => name === 'settings' ? settings : undefined,
     effect(run) { dispose = run() },
   }, current, { fiber: owner })
-  assert.equal(legacy.get().usageMode, 'token')
+  assert.equal(scope.get().pets[0].name, '测试宠物')
+  assert.equal(scope.get().usageMode, 'token')
   assert.equal(active, owner)
-  await legacy.update({ desktopMode: true })
+  await scope.update({ desktopMode: true })
   assert.deepEqual(updates, [['dsh-pet-remielle', { desktopMode: true }]])
   dispose()
   assert.equal(active, null)

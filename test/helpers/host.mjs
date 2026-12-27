@@ -17,7 +17,7 @@ export async function invoke(handler, method = 'GET', body, peer) {
   return response
 }
 
-export function startHost(context, services = {}) {
+export function startHost(context, services = {}, config) {
   const listeners = new Map()
   const routes = new Map()
   const cleanups = []
@@ -25,22 +25,38 @@ export function startHost(context, services = {}) {
     for (const cleanup of cleanups.splice(0).reverse()) cleanup()
   }
   context.after(close)
+  const watchers = new Set()
+  const settings = config && {
+    describe() {},
+    update(name, patch) {
+      Object.assign(config, patch)
+      for (const listener of watchers) listener()
+    },
+  }
   const host = {
+    sessions: services.sessions,
     logger: { error(message) { throw new Error(message) }, warn() {} },
-    get(name) { return services[name] },
+    get(name) { return name === 'settings' && settings ? settings : services[name] },
     effect(callback) {
       const cleanup = callback()
       if (typeof cleanup === 'function') cleanups.push(cleanup)
       return cleanup
     },
     inject(names, callback) { callback(host) },
-    on(name, callback) { listeners.set(name, callback); return () => listeners.delete(name) },
+    on(name, callback) {
+      if (name === 'loader/volatile-update') {
+        watchers.add(callback)
+        return () => watchers.delete(callback)
+      }
+      listeners.set(name, callback)
+      return () => listeners.delete(name)
+    },
     webServer: {
-      port: 3080,
+      getOrigin: () => 'http://127.0.0.1:3080',
       register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path) },
     },
   }
-  apply(host)
+  apply(host, config)
   async function subscribe(query = '') {
     const frames = []
     const stream = Object.assign(new EventEmitter(), {
@@ -56,5 +72,5 @@ export function startHost(context, services = {}) {
     await routes.get(STREAM_ENDPOINT)(request('GET', undefined, { url: STREAM_ENDPOINT + query }), stream)
     return stream
   }
-  return { listeners, routes, subscribe, close }
+  return { listeners, routes, subscribe, close, settings }
 }

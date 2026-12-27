@@ -539,21 +539,24 @@ export class PetReducer {
   }
 
   #todo(record, event) {
-    const todos = Array.isArray(event.data?.todos) ? event.data.todos : []
+    // todo/write 是整表替换。空表清除任务与进度，全部完成只保留计数。
+    const todos = event.data?.todos
+    if (!Array.isArray(todos)) return []
     const current = todos.find((todo) => todo?.status === 'in_progress')
       ?? todos.find((todo) => todo?.status === 'pending')
     const progress = progressOf(todos)
-    if (!current?.content && !progress) return []
-    const nextTask = current?.content ? String(current.content) : record.task
+    const nextTask = current?.content ? String(current.content) : undefined
     const unchanged = nextTask === record.task
       && progress?.completed === record.progress?.completed
       && progress?.total === record.progress?.total
+      && progress?.current === record.progress?.current
     if (unchanged) return []
     record.task = nextTask
     record.progress = progress
     record.updatedAt = ++this.clock
     const selection = this.#select()
-    if (selection.record.id !== record.id) return this.#render(selection)
+    if (selection.record.id !== record.id || this.selectedSessionId !== record.id) return this.#render(selection)
+    this.#remember(selection)
     return [createMessage(PetMessageKind.TASK, {
       sessionId: record.id,
       sourceSeq: event.seq,
@@ -561,7 +564,7 @@ export class PetReducer {
       progress: record.progress,
       project: record.project,
       message: taskCopy(record.task),
-      detail: detailFor(record, '执行阶段'),
+      detail: detailFor(record),
     })]
   }
 
@@ -681,6 +684,12 @@ export class PetReducer {
   }
 
   #update(record, state, payload) {
+    // 并发工具和流式帧只更新等待结束后要恢复的状态，不能盖过真实审批或提问。
+    if (record.waits.length && (state === PetState.THINKING || state === PetState.WORKING)) {
+      record.savedState = state
+      record.savedPayload = payload
+      return
+    }
     record.state = state
     record.payload = payload
     record.updatedAt = ++this.clock
@@ -883,6 +892,7 @@ export class PetReducer {
       record.task ?? '',
       record.progress?.completed ?? '',
       record.progress?.total ?? '',
+      record.progress?.current ?? '',
     ].join('|')
   }
 }

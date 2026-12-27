@@ -5,7 +5,7 @@ export const CLIENT = new URL('../../lib/client.js', import.meta.url)
 export const CLIENT_CORE = new URL('../../src/client.core.js', import.meta.url)
 const loadClient = new Function('window', 'document', 'EventSource', 'fetch', 'navigator', 'Blob', readFileSync(CLIENT, 'utf8'))
 
-export function createHarness(initialCurrent = 'other', autoSelect = true, snapshotItems = [], modernNavigation = false, withLayout = true, services = {}) {
+export function createHarness(initialCurrent = 'other', autoSelect = true, snapshotItems = {}, withLayout = true, services = {}) {
   const elements = []
   const fetches = []
   const opened = []
@@ -14,7 +14,8 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   let nextTimer = 0
   const styleWrites = []
   let current = initialCurrent
-  let sessionListener
+  const sessionListeners = new Set()
+  const intervals = new Map()
   let stream
   let visibilityState = 'visible'
   let focused = true
@@ -92,65 +93,9 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
 
   const body = element('body')
   const head = element('head')
-  const allowClicks = []
-  const allowBtn = {
-    textContent: ' 允许一次 ',
-    innerText: ' 允许一次 ',
-    getAttribute() { return '' },
-    click() { allowClicks.push('allow') },
-  }
-  const rejectBtn = {
-    textContent: '拒绝',
-    innerText: '拒绝',
-    getAttribute() { return '' },
-    click() { allowClicks.push('reject') },
-  }
-  const approvalPanel = {
-    querySelectorAll(sel) {
-      if (String(sel).includes('button')) return [rejectBtn, allowBtn]
-      return []
-    },
-  }
-  // 第二个审批面板：挂在**另一个**会话根（otherConversationFrame）下。
-  //
-  // 它必须带一个可点按钮。此前这里 querySelectorAll 恒返回 []，理由写的是
-  // 「多面板时一个都不点，所以不需要按钮」——那个理由只对 document 级闸门成立，
-  // 对会话作用域分支是致命的：根里没有可点按钮时，approvalPanels() 哪怕把别的
-  // 会话根也收了进来，结果与只收当前根**完全一样**，于是
-  // `if (sessionId && rootSession !== sessionId) continue` 这句删掉也测不出来
-  // （变异验证：改成 if (false) continue，287 用例全绿）。按钮文案与正确那个
-  // 区分开，点错根就会记成别的，断言随之报红。
-  const otherAllowBtn = {
-    textContent: '允许一次（other 会话）',
-    innerText: '允许一次（other 会话）',
-    getAttribute() { return '' },
-    click() { allowClicks.push('allow-other') },
-  }
-  const otherApprovalPanel = {
-    querySelectorAll(sel) {
-      if (String(sel).includes('button')) return [otherAllowBtn]
-      return []
-    },
-  }
   const conversationFrame = {
     getAttribute(name) { return name === 'data-conversation-session' ? current : '' },
-    querySelectorAll(sel) {
-      if (sel === '[data-approval-key]') return [approvalPanel]
-      return []
-    },
   }
-  const otherConversationFrame = {
-    getAttribute(name) { return name === 'data-conversation-session' ? 'other-session' : '' },
-    querySelectorAll(sel) {
-      if (sel === '[data-approval-key]') return [otherApprovalPanel]
-      return []
-    },
-  }
-  // 默认模拟「页面带 [data-conversation-session] 作用域」的新宿主，approvalPanels
-  // 走 scoped 分支。测试可用 setApprovalDom 切成「无作用域 + document 级面板」，
-  // 以覆盖那条从未被走到的 panels.length === 1 闸门。
-  let scopedRoots = [otherConversationFrame, conversationFrame]
-  let loosePanels = [otherApprovalPanel, approvalPanel]
   const document = {
     body,
     head,
@@ -169,14 +114,14 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     },
     querySelector(sel) {
       if (sel === 'title') return titleNode
-      return sel === '[data-conversation-session]' ? conversationFrame : sel === '[data-approval-key]' ? approvalPanel : null
+      return sel === '[data-conversation-session]' ? conversationFrame : null
     },
     querySelectorAll(sel) {
-      if (sel === '[data-conversation-session]') return scopedRoots
+      if (sel === '[data-conversation-session]') return [conversationFrame]
       if (sel === '[data-rm2-pet-root]') {
         return elements.filter((node) => node.attrs && 'data-rm2-pet-root' in node.attrs && !node.removed)
       }
-      return sel === '[data-approval-key]' ? loosePanels : []
+      return []
     },
   }
   const titleNode = {}
@@ -203,7 +148,6 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     __ModuleLoader__: { load(entry) { window.factory = entry.factory } },
     innerWidth: 1280,
     innerHeight: 800,
-    localStorage: { setItem() {} },
     addEventListener(name, listener) {
       const listeners = windowListeners.get(name) ?? []
       listeners.push(listener)
@@ -212,8 +156,12 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     removeEventListener(name, listener) {
       windowListeners.set(name, (windowListeners.get(name) ?? []).filter((entry) => entry !== listener))
     },
-    setInterval() { return 1 },
-    clearInterval() {},
+    setInterval(listener, ms) {
+      const id = ++nextTimer
+      intervals.set(id, { listener, ms })
+      return id
+    },
+    clearInterval(id) { intervals.delete(id) },
     setTimeout(listener) {
       const id = ++nextTimer
       timers.push({ id, listener, cancelled: false })
@@ -225,7 +173,6 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     },
     requestAnimationFrame() { return 1 },
     cancelAnimationFrame() {},
-    dispatchEvent() {},
   }
   let stateResponse = { ok: true, status: 200, json: async () => null }
   const fetch = async (url, options = {}) => {
@@ -241,8 +188,9 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   }
 
   loadClient(window, document, EventSourceStub, fetch, navigatorStub, BlobStub)
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: Symbol('Fragment') }
   const moduleExports = window.factory((id) => {
-    if (id === 'react') return { createElement: () => ({}), Fragment: Symbol('Fragment') }
+    if (id === 'react') return react
     throw new Error(`unexpected require: ${id}`)
   })
   const slots = {
@@ -253,20 +201,21 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     opened.push(sessionId)
     if (autoSelect) {
       current = sessionId
-      sessionListener?.()
+      for (const listener of [...sessionListeners]) listener()
     }
   }
   const sessions = {
     list: {
-      getSnapshot: () => modernNavigation
-        ? { byId: { ...snapshotItems, ...(current ? { [current]: { id: current, retainedBy: { mainView: 1 } } } : {}) } }
-        : { current, byId: snapshotItems },
+      getSnapshot() {
+        const byId = { ...snapshotItems }
+        if (current) byId[current] = { ...byId[current], id: current, retainedBy: { mainView: 1 } }
+        return { byId }
+      },
       subscribe(listener) {
-        sessionListener = listener
-        return () => { if (sessionListener === listener) sessionListener = undefined }
+        sessionListeners.add(listener)
+        return () => sessionListeners.delete(listener)
       },
     },
-    ...(modernNavigation ? {} : { open: openSession }),
   }
   const uiWorkspace = { openSession }
   const panelListeners = new Set()
@@ -292,9 +241,10 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     slots,
     sessions,
     remote,
+    on: services.on,
     get(name) {
       if (Object.hasOwn(services, name)) return services[name]
-      if (modernNavigation && name === 'uiWorkspace') return uiWorkspace
+      if (name === 'uiWorkspace') return uiWorkspace
       if (name === 'layout') return withLayout ? layout : undefined
       if (name === 'remote') return remote
       return undefined
@@ -322,7 +272,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   }
   function select(sessionId) {
     current = sessionId
-    sessionListener?.()
+    for (const listener of [...sessionListeners]) listener()
   }
   function flushTitleTimers() {
     const queued = timers.splice(0)
@@ -330,8 +280,11 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
       if (!timer.cancelled) timer.listener()
     }
   }
-  function dispatchWindowEvent(name) {
-    for (const listener of windowListeners.get(name) ?? []) listener({})
+  function dispatchWindowEvent(name, event = {}) {
+    for (const listener of windowListeners.get(name) ?? []) listener(event)
+  }
+  function tickInterval(ms) {
+    for (const entry of [...intervals.values()]) if (entry.ms === ms) entry.listener()
   }
   function dispatchDocumentEvent(name) {
     for (const listener of documentListeners.get(name) ?? []) listener({})
@@ -349,16 +302,12 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     dispatchWindowEvent(next ? 'focus' : 'blur')
   }
   return {
-    allowClicks, applyAgain: () => moduleExports.apply(makeCtx()),
+    applyAgain: () => moduleExports.apply(makeCtx()),
     emitRemote: (name, ...args) => { for (const sub of [...remoteSubs]) if (sub.name === name) sub.cb(...args) },
     remoteSubs, roots: () => body.children.filter((child) => child.attrs && 'data-rm2-pet-root' in child.attrs && !child.removed).length,
-    beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent,
+    beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent, tickInterval,
     dispose: () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() },
-    elements, fetches, navigator: navigatorStub, opened, panel: approvalPanel, otherPanel: otherApprovalPanel, pollState, select, send,
-    setApprovalDom(next) {
-      if (Array.isArray(next.scopedRoots)) scopedRoots = next.scopedRoots
-      if (Array.isArray(next.loosePanels)) loosePanels = next.loosePanels
-    },
+    elements, fetches, navigator: navigatorStub, opened, pollState, react, select, send,
     setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.length, window,
   }
 }

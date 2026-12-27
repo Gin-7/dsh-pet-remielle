@@ -184,9 +184,8 @@ app.whenReady().then(() => {
   // 整窗钳制——宠物图贴窗口底部（.pet 为 flex-end），把图拖到屏幕顶缘时窗口
   // 上部必然伸出屏幕外（实测保存值 y=-381），整窗钳制会把窗口拽回 y=0，
   // 表现为「位置没记忆」（issue #21 追加反馈：切换模式后位置丢失）。
-  {
-    let [px, py] = win.getPosition()
-    if (persistedPos) {
+  function positionBounds(px, py, clamp) {
+    if (clamp) {
       try {
         let u0x = Infinity, u0y = Infinity, u1x = -Infinity, u1y = -Infinity
         for (const d of screen.getAllDisplays()) {
@@ -205,8 +204,9 @@ app.whenReady().then(() => {
         py = cy !== null ? cy : Math.min(Math.max(py, loY), hiY)
       } catch { /* 屏幕枚举失败时保留原坐标 */ }
     }
-    win.setBounds({ x: px, y: py, width: petW, height: petH })
+    return { x: px, y: py, width: petW, height: petH }
   }
+  win.setBounds(positionBounds(...win.getPosition(), !!persistedPos))
 
   // Click-through: transparent margins must not block the desktop. Renderer
   // mousemove + { forward: true } does not work on Windows when only the
@@ -329,11 +329,6 @@ app.whenReady().then(() => {
     drag.ty = ny
     win.setBounds({ x: nx, y: ny, width: petW, height: petH })
   })
-  // 位置持久化兜底（issue #21 "有时不记忆"）：回写原本只有渲染层 pointerup
-  // 一条路径，链路任何一环失手（moved 未置位、fetch 被静默吞掉、拖完立刻退出）
-  // 都会丢档。渲染层唯一必然发出的是 dragEnd IPC（endPetDrag 无条件调用），
-  // 所以主进程在 drag-end 处经桌面通道 PATCH 宿主 config 兜底。
-  // 与渲染层写同一坐标，幂等；坐标没变时跳过。
   let readyAttempts = 0
   const reportDesktopReady = () => {
     readyAttempts += 1
@@ -347,7 +342,14 @@ app.whenReady().then(() => {
         else console.error(`dsh-pet-window: 就绪通知失败 (${error.code || error.name})`)
       })
   }
-  let lastSavedPos = null
+  // Windows 程序化移动不一定触发 moved，统一在拖动结束时读取实际坐标并保存。
+  let pendingPositionWrite
+  function savePosition(body, label) {
+    const submit = () => patchHostConfig(body, label)
+    const write = pendingPositionWrite ? pendingPositionWrite.then(submit) : submit()
+    pendingPositionWrite = write
+    return write
+  }
   function patchHostConfig(body, label) {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 2000)
@@ -358,21 +360,21 @@ app.whenReady().then(() => {
       signal: ctrl.signal,
     }).then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return res.body?.cancel()
+      void res.body?.cancel()?.catch(() => {})
+      return true
     }).catch((err) => {
       // 窗口/页面销毁（宿主退出、插件卸载、窗口关闭）会让在途请求以 AbortError
       // 结束，这是预期路径，不刷错误日志；其余失败仍要可见。
-      if (err && (err.name === 'AbortError' || /aborted/i.test(String(err.message)))) return
+      if (err && (err.name === 'AbortError' || /aborted/i.test(String(err.message)))) return false
       console.error(`dsh-pet-window: ${label} failed: ${err.message}`)
+      return false
     }).finally(() => clearTimeout(timer))
   }
   function persistPosition() {
     if (!win || win.isDestroyed()) return
     const [x, y] = win.getPosition()
     const body = { desktopX: Math.round(x), desktopY: Math.round(y) }
-    if (lastSavedPos && lastSavedPos.desktopX === body.desktopX && lastSavedPos.desktopY === body.desktopY) return
-    lastSavedPos = body
-    void patchHostConfig(body, 'persist position')
+    void savePosition(body, 'persist position')
   }
 
   ipcMain.on('drag-end', () => {
@@ -380,19 +382,19 @@ app.whenReady().then(() => {
     // 而菜单贴右扩窗会左移窗口 x（宠物视觉不动），此时 getPosition 读到的是
     // 扩窗坐标——无条件回写就会把扩窗 x 存进档，表现为「y 记忆（菜单不改
     // y）而 x 丢失」。只有真实拖动（drag 非空）才允许存档。
-    const wasDragging = drag !== null
+    const wasDragging = Number.isFinite(drag?.tx)
     drag = null
     if (wasDragging) persistPosition()
   })
 
-  // Return current window position for persistence.
-  ipcMain.handle('get-position', () => {
+  // 等待对应拖动的写入完成再确认落点。拒写时渲染层按宿主状态恢复。
+  ipcMain.handle('get-position', async () => {
     const [x, y] = win.getPosition()
+    if (pendingPositionWrite && !await pendingPositionWrite) return null
     return { x: Math.round(x), y: Math.round(y) }
   })
 
-  // 渲染层询问「本窗是否已按宿主持久化坐标定位」：有则渲染层跳过 localStorage
-  // 的 moveTo 兜底（旧存档会与宿主坐标打架），无则沿用旧行为。
+  // 渲染层用建窗坐标和第一条状态快照比对，避免重复定位。
   ipcMain.handle('get-initial-position', () => persistedPos)
 
   // 右键菜单：渲染层按工作区用与网页相同的右→左→上公式选出落点，再把窗口
@@ -515,9 +517,7 @@ app.whenReady().then(() => {
   // menu-restore 会按 menuBase 把窗口搬回重置前的位置，重置就白做了。
   // 页面内宠物的位置存档（锚点 + 两套旧存档）也一并清空——两端是两个位置存储，
   // 只清一个会让「重置位置」在切换模式后失效。
-  ipcMain.handle('reset-position', async () => {
-    if (!win || win.isDestroyed()) return null
-    menuBase = null
+  function defaultPosition() {
     let x = 0
     let y = 0
     try {
@@ -527,21 +527,34 @@ app.whenReady().then(() => {
         ? Math.round(wa.y + wa.height - petH)
         : Math.round(wa.y + (wa.height - petH) / 2)
     } catch { /* 屏幕枚举失败就退 (0,0)：至少动一下，别让用户以为没生效 */ }
-    const next = { x, y, width: petW, height: petH }
+    return positionBounds(x, y, false)
+  }
+  async function movePosition(pos) {
+    if (!win || win.isDestroyed() || drag) return null
+    menuBase = null
+    const next = pos ? positionBounds(pos.x, pos.y, true) : defaultPosition()
     const b = win.getContentBounds()
-    const originMoves = b.x !== x || b.y !== y
+    const originMoves = b.x !== next.x || b.y !== next.y
     await withHiddenMove(originMoves, async () => {
       applyBounds(next)
       if (originMoves) await applyShiftInPage(0, 0)
       applyBounds(next)
     })
-    lastSavedPos = null // 允许下一次真实拖动重新存档
-    void patchHostConfig({
+    return next
+  }
+  ipcMain.handle('sync-position', (event, pos) => {
+    if (!fromPet(event) || (pos !== null && !(Number.isFinite(pos?.x) && Number.isFinite(pos?.y)))) return null
+    return movePosition(pos)
+  })
+  ipcMain.handle('reset-position', async () => {
+    const next = await movePosition(null)
+    if (!next) return null
+    const saved = await savePosition({
       posX: null, posY: null, posRelX: null, posRelY: null,
       posAnchorX: null, posGapX: null, posAnchorY: null, posGapY: null,
       desktopX: null, desktopY: null,
     }, 'reset position')
-    return next
+    return saved ? next : null
   })
 
   const fromPet = (event) => !win.isDestroyed() && event.senderFrame === win.webContents.mainFrame && event.senderFrame?.url === url
@@ -739,9 +752,9 @@ app.whenReady().then(() => {
     shown = true
     reportDesktopReady()
     // show 时 Electron 可能对超出 workArea 的窗口再做一次 fit 钳制；显示稳定
-    // 后重申完整尺寸兜底。
+    // 后重申完整尺寸兜底。此时若菜单已扩窗，保留菜单尺寸直至关闭。
     setTimeout(() => {
-      if (win.isDestroyed()) return
+      if (win.isDestroyed() || menuBase != null) return
       try {
         const [lx, ly] = win.getPosition()
         win.setBounds({ x: lx, y: ly, width: petW, height: petH })

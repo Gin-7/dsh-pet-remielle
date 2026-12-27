@@ -29,7 +29,7 @@ function element() {
   }
 }
 
-function loadView(context) {
+function loadView(context, options = {}) {
   context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
   const brand = html.match(/<template id="bubbleBrand">([\s\S]*?)<\/template>/)[1]
   const template = { content: { firstElementChild: { cloneNode: () => ({ svg: brand }) } } }
@@ -53,6 +53,7 @@ function loadView(context) {
       return { ok: true, json: async () => options.method === 'POST' ? { delivered: true } : null }
     },
   }
+  Object.assign(view, options)
   view.window = view
   viewScript.runInNewContext(view)
   return { view, posts, opened: () => opened }
@@ -179,6 +180,7 @@ function startWindow(context) {
       ...channel,
       async requestDesktopChannel(connection, request) {
         requests.push(request)
+        if (win.onRequest) return win.onRequest(request)
         return { ok: true, json: async () => win.reply ?? { ok: true, desktopHost: true } }
       },
     },
@@ -269,6 +271,19 @@ test('桌宠只上报一次就绪，失焦取消唤起，仅找不到原窗口�
   assert.equal(quit.mock.callCount(), 1)
 })
 
+test('桌面窗刚显示就打开菜单时，启动后的尺寸校正不能裁掉菜单', async context => {
+  const { win, bridge } = startWindow(context)
+  const base = win.getContentBounds()
+  win.canShow = true
+  bridge.viewReady()
+  await bridge.menuExpand(0, 0, 550, 720)
+  context.mock.timers.tick(250)
+  assert.equal(win.getContentBounds().width, 550)
+  assert.equal(win.getContentBounds().height, 720)
+  await bridge.menuRestore()
+  assert.deepEqual(win.getContentBounds(), base)
+})
+
 test('菜单扩窗不会污染拖动存档，重置同时清空新旧坐标并阻止菜单恢复旧位置', async (context) => {
   const { win, bridge, cursor, requests } = startWindow(context)
   const move = async (pending) => {
@@ -299,4 +314,100 @@ test('菜单扩窗不会污染拖动存档，重置同时清空新旧坐标并�
     desktopX: null, desktopY: null,
   })
   assert.match(html, /localStorage\.removeItem\('dsh-pet-window-pos'\)/)
+})
+
+test('宿主同步只移动桌面窗，在虚拟桌面钳位，不回写配置或中断正在进行的拖动', async context => {
+  const { win, bridge, requests, dispatch } = startWindow(context)
+  const move = async pos => {
+    const pending = bridge.syncPosition(pos)
+    await setImmediate()
+    context.mock.timers.tick(16)
+    return pending
+  }
+  await move({ x: 460, y: -80 })
+  assert.deepEqual(win.getPosition(), [460, -80])
+  await move({ x: 9000, y: -9000 })
+  assert.deepEqual(win.getPosition(), [1120, -440])
+  await move(null)
+  assert.deepEqual(win.getPosition(), [400, 190])
+  bridge.dragStart(20, 110)
+  assert.equal(await bridge.syncPosition({ x: 1, y: 2 }), null)
+  bridge.dragEnd()
+  assert.equal(dispatch('sync-position', { x: NaN, y: 3 }), null)
+  assert.deepEqual(win.getPosition(), [400, 190])
+  assert.equal(requests.length, 0)
+})
+
+test('桌面连续拖动按提交顺序保存，拒写时不会把预览当成已确认位置', async context => {
+  const { win, bridge, cursor, requests } = startWindow(context)
+  let finish
+  win.onRequest = () => new Promise(resolve => { finish = resolve })
+  function drag() {
+    bridge.dragStart(20, 110)
+    cursor.x += 50
+    cursor.y += 20
+    bridge.dragMove()
+    bridge.dragEnd()
+    return bridge.getPosition()
+  }
+  const first = drag()
+  const second = drag()
+  assert.equal(requests.length, 1)
+  finish({ ok: true })
+  assert.deepEqual({ ...await first }, { x: 350, y: -80 })
+  assert.equal(requests.length, 2)
+  assert.deepEqual(await requests[1].json(), { desktopX: 400, desktopY: -60 })
+  finish({ ok: false, status: 409 })
+  assert.equal(await second, null)
+})
+
+test('桌面窗以宿主坐标为准，忽略本地旧缓存和落后于 SSE 的轮询，菜单和拖动期间延后同步', async context => {
+  const changes = []
+  const storage = []
+  const enabled = []
+  let finishPoll
+  const { view } = loadView(context, {
+    localStorage: {
+      getItem: () => { storage.push('read'); return '{"x":300,"y":90}' },
+      setItem: () => storage.push('write'),
+      removeItem: key => storage.push(key),
+    },
+    petBridge: {
+      getInitialPosition: async () => null,
+      syncPosition: async pos => { changes.push(pos ? [pos.x, pos.y] : null); return {} },
+    },
+    fetch: () => new Promise(resolve => { finishPoll = resolve }),
+    moveTo: () => changes.push('legacy'),
+  })
+  view.__petBalance = { setEnabled: (...args) => enabled.push(args), init() {} }
+  const saved = { desktopX: 50, desktopY: -80, hidden: true, showBubbleUsage: true, balanceRevision: 11 }
+  const reset = { ...saved, desktopX: null, desktopY: null }
+  const send = snapshot => view.source.onmessage({ data: JSON.stringify(snapshot) })
+  send(reset)
+  finishPoll({ ok: true, json: async () => saved })
+  await setImmediate()
+  assert.deepEqual(enabled, [[true, 11]])
+  assert.deepEqual(changes, [])
+  assert.deepEqual(storage, ['dsh-pet-window-pos'])
+  send(saved)
+  await setImmediate()
+  send(saved)
+  view.dragState = { locked: true }
+  send(reset)
+  assert.deepEqual(changes, [[50, -80]])
+  view.endPetDrag(true)
+  await setImmediate()
+  assert.deepEqual(changes, [[50, -80], null])
+  view.menuOpen = true
+  send({ ...saved, hidden: false, petId: 'pet', sessions: [], showBubbleUsage: false })
+  assert.deepEqual(changes, [[50, -80], null])
+  view.closeMenu()
+  await setImmediate()
+  assert.deepEqual(changes, [[50, -80], null, [50, -80]])
+  assert.deepEqual(storage, ['dsh-pet-window-pos'])
+  view.petBridge.getPosition = async () => null
+  view.persistWindowPos()
+  await setImmediate()
+  assert.deepEqual(changes.at(-1), [50, -80])
+  assert.equal(changes.length, 4, '主进程拒写后应重新应用宿主落点')
 })

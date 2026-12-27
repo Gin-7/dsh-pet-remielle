@@ -27,6 +27,25 @@ export function normalizeUsageMode(m) {
   return m === 'token' ? 'token' : 'ledger'
 }
 
+// DSH 充值钱包和赠金钱包都可能包含多种币种。保留单币种字段供旧客户端读取。
+function sumWallets(wallets, field) {
+  if (!Array.isArray(wallets) || !wallets.length) return null
+  const balances = {}
+  for (const wallet of wallets) {
+    const raw = wallet?.[field]
+    if (typeof raw !== 'number' && !(typeof raw === 'string' && raw.trim())) return null
+    const code = String(wallet?.currency || '')
+    const known = /^[A-Z]{3}$/.test(code)
+    if (!known && wallets.length > 1) return null
+    const currency = known ? code : 'CNY'
+    balances[currency] = (balances[currency] ?? 0) + Number(raw)
+    if (!Number.isFinite(balances[currency])) return null
+  }
+  const currencies = Object.keys(balances).sort()
+  const currency = currencies.includes('CNY') ? 'CNY' : currencies[0]
+  return { currency, totalBalance: balances[currency], balances }
+}
+
 /**
  * `usage/by_api_key/cost` returns the platform's own cost per hour bucket
  * (`data.biz_data.data[].series[].buckets[].cost`, CNY string). Summing them
@@ -75,24 +94,32 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
 
   let balanceCache = null
   let balanceInFlight = null
+  let generation = 0
+  let resetBaseline = false
+  const superseded = { ok: false, code: 'SUPERSEDED', error: '余额请求已失效' }
   let lastUsageError = null
 
   async function fetchBalance() {
     // 登录账号优先：与设置页「账号与余额」同源（充值 + 赠金），且和用量令牌同账号。
     // 未登录 / 服务未挂载 / 查询失败时再回落 API key 的 /user/balance。
+    let accountUnavailable = false
     if (typeof getAccountBalance === 'function') {
       try {
         const account = await getAccountBalance()
-        if (account && Number.isFinite(account.totalBalance)) {
+        const total = account?.status === 'ready'
+          ? sumWallets([...account.value, ...(account.bonusWallets ?? [])], 'balance')
+          : sumWallets([account], 'totalBalance')
+        if (total) {
           return {
             ok: true,
-            totalBalance: account.totalBalance,
-            currency: account.currency || 'CNY',
+            ...total,
             balanceSource: 'account',
             updatedAt: new Date(now()).toISOString(),
           }
         }
+        accountUnavailable = account?.status === 'failed'
       } catch (err) {
+        accountUnavailable = true
         logger('account-balance', String((err && err.message) || err).slice(0, 160))
       }
     }
@@ -102,10 +129,14 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
     } catch (err) {
       return { ok: false, code: 'NO_KEY', error: '凭据读取失败: ' + String((err && err.message) || err).slice(0, 160) }
     }
-    if (!cred) {
+    if (!cred?.value) {
+      if (accountUnavailable && balanceCache?.payload.balanceSource !== 'apikey') {
+        return { ok: false, code: 'ACCOUNT_UNAVAILABLE', transient: true, error: '账号余额暂不可用' }
+      }
       return { ok: false, code: 'NO_KEY', error: '未配置 DEEPSEEK_API_KEY' }
     }
     let lastErr = null
+    let transient = true
     for (let attempt = 0; attempt < 2; attempt++) {
       let res
       try {
@@ -120,6 +151,7 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
       }
       if (!res.ok) {
         lastErr = new Error('HTTP ' + res.status)
+        transient = res.status >= 500 || res.status === 408 || res.status === 429
         if (res.status < 500) break
         if (attempt === 0) await new Promise((r) => setTimeout(r, 500))
         continue
@@ -131,23 +163,21 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
         lastErr = err
         break
       }
-      const info = data && Array.isArray(data.balance_infos) ? data.balance_infos[0] : null
-      if (!info || info.total_balance === undefined) {
+      const total = sumWallets(data?.balance_infos, 'total_balance')
+      if (!total) {
         return { ok: false, code: 'SHAPE', error: '余额接口返回结构异常' }
       }
       return {
         ok: true,
-        totalBalance: Number(info.total_balance),
-        currency: /^[A-Z]{3}$/.test(String(info.currency || '')) ? String(info.currency) : 'CNY',
+        ...total,
         balanceSource: 'apikey',
         updatedAt: new Date(now()).toISOString(),
       }
     }
-    const transient = !(lastErr && /^HTTP 4\d\d/.test(lastErr.message))
     return {
       ok: false,
       code: 'HTTP',
-      transient: transient,
+      transient,
       error: '余额接口请求失败: ' + String((lastErr && lastErr.message) || lastErr).slice(0, 200),
     }
   }
@@ -243,7 +273,7 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
         if (parsed && typeof parsed === 'object' && typeof parsed.date === 'string') return parsed
       } catch (err) { /* try next */ }
     }
-    return { date: todayKey(), lastBalance: null, todayUsage: 0, history: {} }
+    return { date: todayKey(), lastBalance: null, todayUsage: 0, usageByCurrency: {}, history: {} }
   }
 
   function writeUsageLedger(led) {
@@ -257,40 +287,60 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
     return false
   }
 
-  /** 记账模式：每次观测到余额后，用余额正差值累计当天用量（跨天自动归零并归档）。 */
-  function recordLedgerUsage(currentBalance) {
+  // 换号通知与新余额之间可能重启。只清比较基线，同币种的当天累计继续保留。
+  function clearLedgerBaseline() {
+    const led = readUsageLedger()
+    if (led.lastBalance == null && !led.lastBalances) return
+    led.lastBalance = null
+    delete led.lastBalances
+    delete led.balanceSource
+    resetBaseline = !writeUsageLedger(led)
+    if (resetBaseline) logger('ledger-reset', '无法保存换号后的余额基准')
+  }
+
+  /** 只比较同一来源前后两次都有的币种。旧账本无来源标记，首次读取仅补齐基准。 */
+  function recordLedgerUsage({ balanceSource, balances, currency, totalBalance }) {
     const t = todayKey()
     const led = readUsageLedger()
+    const usage = led.usageByCurrency ?? { [led.currency || 'CNY']: led.todayUsage ?? 0 }
     if (led.date !== t) {
       if (led.date && typeof led.todayUsage === 'number') {
         led.history = led.history || {}
-        led.history[led.date] = led.todayUsage
+        led.history[led.date] = Object.keys(usage).length === 1 && usage.CNY !== undefined ? usage.CNY : usage
       }
       led.date = t
-      led.lastBalance = currentBalance
-      led.todayUsage = 0
+      led.usageByCurrency = {}
+      delete led.lastBalances
     } else {
-      const prev = typeof led.lastBalance === 'number' ? led.lastBalance : currentBalance
-      if (typeof prev === 'number' && typeof currentBalance === 'number' && currentBalance < prev) {
-        led.todayUsage = (typeof led.todayUsage === 'number' ? led.todayUsage : 0) + (prev - currentBalance)
-      }
-      led.lastBalance = currentBalance
+      led.usageByCurrency = usage
     }
+    for (const [code, amount] of Object.entries(balances)) {
+      const prev = !resetBaseline && led.balanceSource === balanceSource ? led.lastBalances?.[code] : undefined
+      const spent = Number.isFinite(prev) ? Math.max(0, prev - amount) : 0
+      led.usageByCurrency[code] = (led.usageByCurrency[code] ?? 0) + spent
+    }
+    led.lastBalances = balances
+    led.balanceSource = balanceSource
+    led.currency = currency
+    led.lastBalance = totalBalance
+    led.todayUsage = led.usageByCurrency[currency]
     const keys = Object.keys(led.history || {}).sort()
     while (keys.length > 30) {
       delete led.history[keys.shift()]
     }
-    writeUsageLedger(led)
+    if (writeUsageLedger(led)) resetBaseline = false
     return led
   }
 
-  async function getBalancePayload(usageMode) {
+  async function getBalancePayload(usageMode, request) {
     const payload = await fetchBalance()
+    if (request !== generation) return superseded
     if (!payload.ok) return payload
     // 无论哪种模式，都先把余额观测记入账本（自动累积记账数据）
-    const led = recordLedgerUsage(Number(payload.totalBalance))
+    const led = recordLedgerUsage(payload)
     const mode = normalizeUsageMode(usageMode)
     const full = { ...payload }
+    full.usageByCurrency = Object.fromEntries(Object.keys(payload.balances).map(code => [code, led.usageByCurrency[code]]))
     full.isPeak = holidays.isPeak(Math.floor(now() / 1000))
     // 日历刷新属后台行为，不阻塞余额展示；失败静默（内置表兜底仍在）。
     void holidays.refresh()
@@ -301,8 +351,10 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
     }
     // token：尝试平台令牌实时计算
     const u = await fetchUsage()
+    if (request !== generation) return superseded
     if (u && u.amount !== undefined) {
       full.todayUsage = u.amount
+      full.usageByCurrency = { CNY: u.amount }
       full.usageMode = 'token'
       lastUsageError = null
       return full
@@ -319,14 +371,16 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
     return full
   }
 
-  async function getBalance(usageMode) {
+  async function getBalance(usageMode, { fresh = false } = {}) {
     const at = now()
-    if (balanceCache && at - balanceCache.at < BALANCE_TTL_MS) {
+    if (balanceInFlight) return balanceInFlight
+    if (!fresh && balanceCache && at - balanceCache.at < BALANCE_TTL_MS) {
       return balanceCache.payload
     }
-    if (balanceInFlight) return balanceInFlight
-    balanceInFlight = getBalancePayload(usageMode)
+    const request = generation
+    balanceInFlight = getBalancePayload(usageMode, request)
       .then((payload) => {
+        if (request !== generation) return superseded
         if (payload.ok) {
           balanceCache = { at: now(), payload }
           return payload
@@ -335,23 +389,30 @@ export function createBalanceService({ resolveCredential, getPlatformToken, getA
           // transient network/API blip: keep serving the last known balance
           return { ...balanceCache.payload, stale: true, error: payload.error }
         }
-        if (!payload.transient) logger('[pet-balance]', payload.code, payload.error)
+        if (!payload.transient) {
+          balanceCache = null
+          if (payload.code === 'NO_KEY' || payload.code === 'HTTP') clearLedgerBaseline()
+          logger('[pet-balance]', payload.code, payload.error)
+        }
         return payload
       })
-      .catch((err) => ({
+      .catch((err) => request !== generation ? superseded : ({
         ok: false,
         code: 'ERROR',
         error: '余额服务异常: ' + String((err && err.message) || err).slice(0, 200),
       }))
       .finally(() => {
-        balanceInFlight = null
+        if (request === generation) balanceInFlight = null
       })
     return balanceInFlight
   }
 
-  /** Force the next request to recompute (e.g. when usageMode changes). */
-  function invalidate() {
+  /** 切断旧请求与缓存、账本的关联，避免旧回包清掉新请求。 */
+  function invalidate({ accountChanged = false } = {}) {
+    generation++
+    balanceInFlight = null
     balanceCache = null
+    if (accountChanged) clearLedgerBaseline()
   }
 
   return { getBalance, invalidate, normalizeUsageMode }

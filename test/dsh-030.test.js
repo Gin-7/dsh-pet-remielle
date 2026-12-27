@@ -90,7 +90,9 @@ test('official updates select a compatible version, stop the pet and report roll
   const check = await invoke(checkHandler)
   assert.equal(check.body.latest, '0.5.0')
   const result = await invoke(updateHandler, 'POST', { version: '0.5.0' })
-  assert.deepEqual(calls, ['stop', [PKG, '0.5.0', { registry: list.registry }]])
+  const requestId = getUpdateProgress().requestId
+  assert.ok(requestId)
+  assert.deepEqual(calls, ['stop', [PKG, '0.5.0', { registry: list.registry, requestId }]])
   assert.equal(result.body.application, 'restart-required')
   assert.equal(result.status, 200)
   calls.length = 0
@@ -100,7 +102,8 @@ test('official updates select a compatible version, stop the pet and report roll
   answer = { result: { application: 'failed', error: { code: 'unexpected-package' } }, restore: { application: 'applied' } }
   const failed = await invoke(updateHandler, 'POST')
   assert.equal(failed.status, 500)
-  assert.match(failed.body.output, /unexpected-package.*applied/)
+  assert.equal(failed.body.restore, 'applied')
+  assert.match(failed.body.output, /^已恢复原版本。\nunexpected-package/)
   calls.length = 0
   list.status = 'unavailable'
   list.reason = 'registry unavailable'
