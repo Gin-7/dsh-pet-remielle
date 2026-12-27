@@ -28,12 +28,19 @@ test('沙箱只暴露受限的 petBridge，就绪和打开网页都不能夹带�
     'artworkClear', 'artworkClose', 'artworkFade', 'artworkOpen', 'artworkSet',
     'dragEnd', 'dragMove', 'dragStart', 'getInitialPosition', 'getPosition', 'getWorkArea',
     'menuExpand', 'menuRestore', 'onClickThroughChanged', 'openDshPage', 'openPendingSession', 'resetPosition',
-    'setClickThrough', 'setForceInteractive', 'setHitRects', 'viewReady',
+    'setClickThrough', 'setForceInteractive', 'setHitRects', 'syncPosition', 'viewReady',
   ])
   bridge.viewReady('https://other.test')
   assert.equal(await bridge.openDshPage('https://other.test'), true)
   await bridge.openPendingSession('work', 'https://other.test')
   assert.deepEqual(calls, [['send', 'pet-view-ready'], ['invoke', 'open-dsh-page'], ['invoke', 'open-pending-session', 'work']])
+  await bridge.syncPosition({ x: 3.2, y: -6, extra: 'ignored' })
+  await bridge.syncPosition({ x: '12', y: 0 })
+  await bridge.syncPosition(null)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(3))), [
+    ['invoke', 'sync-position', { x: 3, y: -6 }],
+    ['invoke', 'sync-position', null],
+  ])
 })
 
 test('点击穿透双向只传布尔状态，隔离原生 IPC 事件并支持退订', () => {

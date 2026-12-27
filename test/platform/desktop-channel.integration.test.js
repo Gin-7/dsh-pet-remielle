@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { test } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import channelApi from '../../src/desktop-channel.cjs'
@@ -25,6 +26,39 @@ async function connect(context) {
     new Request(DESKTOP_ORIGIN + path, { method, body: JSON.stringify(body) }), { renderer: true })
   return { channel, config, host, render }
 }
+
+test('网页开启桌面模式或热重载插件后，桌面配置写入不继承启动时的 HMR 事务', async context => {
+  const previous = process.env.DSH_PET_ELECTRON
+  process.env.DSH_PET_ELECTRON = process.execPath
+  context.after(() => {
+    if (previous === undefined) delete process.env.DSH_PET_ELECTRON
+    else process.env.DSH_PET_ELECTRON = previous
+  })
+  const executing = new AsyncLocalStorage()
+  let channel
+  context.mock.method(DesktopWindow.prototype, 'start', function () { channel = this.channel })
+  for (const desktopMode of [false, true]) {
+    channel = undefined
+    const config = { desktopMode }
+    const start = () => startHost(context, { hmr: { executing } }, config)
+    const host = desktopMode ? executing.run(true, start) : start()
+    const update = host.settings.update
+    host.settings.update = (...args) => {
+      if (executing.getStore()) throw new Error('HMR transactions cannot be nested')
+      return executing.run(true, () => update(...args))
+    }
+    if (!desktopMode) host.settings.update('dsh-pet-remielle', { desktopMode: true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(channel)
+    const response = await requestDesktopChannel(channel, new Request(DESKTOP_ORIGIN + CONFIG_ENDPOINT, {
+      method: 'PATCH', body: JSON.stringify({ mirror: true }),
+    }), { renderer: true })
+    const result = await response.json()
+    assert.equal(response.status, 200, result.error)
+    assert.equal(config.mirror, true)
+    host.close()
+  }
+})
 
 test('private desktop transport limits renderer actions and delivers live state without counting a web client', async (context) => {
   const { channel, config, host, render } = await connect(context)

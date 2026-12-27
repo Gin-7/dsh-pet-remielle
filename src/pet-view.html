@@ -655,11 +655,15 @@
     // ---- 动作与模式 ----
     menuEl.appendChild(menuRow('画画', null, function () { playDraw(); closeMenu() }, true))
     menuEl.appendChild(menuRow('重置位置', null, function () {
-      // 渲染层先清掉自己的 localStorage 兜底存档：宿主坐标被清成 null 后
-      // getInitialPosition() 返回 null，下次启动渲染层会拿旧存档 moveTo，
-      // 重置就被悄悄撤销了（见文件末尾的 localStorage 兜底）。
-      try { localStorage.removeItem('dsh-pet-window-pos') } catch (e) { /* storage unavailable */ }
-      if (window.petBridge && window.petBridge.resetPosition) window.petBridge.resetPosition().then(refreshBubbleArea).catch(function () {})
+      if (window.petBridge?.resetPosition) {
+        var request = windowPositionWrite = { previous: positionOf(lastSnapshot) }
+        window.petBridge.resetPosition().then(function (pos) {
+          if (request !== windowPositionWrite) return
+          windowPosition = pos ? null : {}
+          request.failed = !pos
+          refreshBubbleArea()
+        }).catch(function () {}).finally(function () { settleWindowPosition(request) })
+      }
       closeMenu()
     }, true))
     menuEl.appendChild(menuRow(snap?.desktopActive ? '桌面窗口已就绪' : '桌面窗口启动中', null, null))
@@ -789,8 +793,12 @@
     setForceInteractive(false)
     reportHitRects()
     var restore = window.petBridge && window.petBridge.menuRestore && window.petBridge.menuRestore()
-    if (restore && restore.then) restore.then(function () { applyPetShift(0, 0) }).catch(function () { applyPetShift(0, 0) })
-    else applyPetShift(0, 0)
+    function restored() {
+      applyPetShift(0, 0)
+      syncWindowPosition(lastSnapshot)
+    }
+    if (restore && restore.then) restore.then(restored, restored)
+    else restored()
   }
   document.addEventListener('pointerdown', function (e) {
     if (menuOpen && !menuEl.contains(e.target)) closeMenu()
@@ -800,22 +808,67 @@
     openMenuAt()
   })
 
-  // --- drag: only from the pet image, JS-driven window move ---
-  // 拖动结束把最终坐标回写宿主持久化（config.desktopX/desktopY）。必须在拖动
-  // 结束处主动 getPosition 读回：Windows 上程序化 setBounds 移动不触发
-  // 'moved' 事件，靠事件做持久化会静默失效（issue #21 实测）。
-  // 主进程在 drag-end IPC 处也有一次同坐标幂等兜底回写，这里任何一环失手
-  // （moved 未置位、fetch 被吞）都不至于丢档。
+  // 以宿主快照为准。建窗时主进程已定位，读取初始坐标只用于判断是否需要再移动。
+  // 不再定时保存 screenX/Y，扩窗或外部重置时旧缓存都可能覆盖正确的宿主坐标。
+  var windowPosition, windowPositionWrite, windowPositionMoving = false
+  var initialWindowPosition = window.petBridge?.getInitialPosition?.() || Promise.resolve(null)
+  initialWindowPosition.catch(function () { return null }).then(function (pos) {
+    if (windowPosition === undefined) windowPosition = pos
+    syncWindowPosition(lastSnapshot)
+  })
+  var clearedPositionCache = false
+  function syncWindowPosition(snapshot) {
+    if (!snapshot || !('desktopX' in snapshot && 'desktopY' in snapshot)) return
+    if (!clearedPositionCache) {
+      try { localStorage.removeItem('dsh-pet-window-pos') } catch (e) { /* storage unavailable */ }
+      clearedPositionCache = true
+    }
+    if (windowPosition === undefined || windowPositionMoving || menuOpen || dragState || !window.petBridge?.syncPosition) return
+    var x = snapshot.desktopX, y = snapshot.desktopY
+    var pos = x === null && y === null ? null : { x: x, y: y }
+    if (pos && (!Number.isFinite(x) || !Number.isFinite(y))) return
+    if (pos ? x === windowPosition?.x && y === windowPosition?.y : windowPosition === null) {
+      if (windowPositionWrite?.until) windowPositionWrite = null
+      return
+    }
+    if (windowPositionWrite) {
+      if (!windowPositionWrite.until || (windowPositionWrite.previous === positionOf(snapshot) && Date.now() < windowPositionWrite.until)) return
+      windowPositionWrite = null
+    }
+    windowPositionMoving = true
+    window.petBridge.syncPosition(pos).then(function (bounds) {
+      if (!bounds) return
+      windowPosition = pos
+      refreshBubbleArea()
+    }).catch(function () {}).finally(function () {
+      windowPositionMoving = false
+      if (lastSnapshot !== snapshot) syncWindowPosition(lastSnapshot)
+    })
+  }
+  function positionOf(snapshot) {
+    return JSON.stringify([snapshot?.desktopX, snapshot?.desktopY])
+  }
+  function settleWindowPosition(request) {
+    if (request !== windowPositionWrite) return
+    request.until = request.failed ? Date.now() : Date.now() + 1500
+    syncWindowPosition(lastSnapshot)
+  }
+  // 新主进程在 drag-end 直接持久化，避免渲染层二次写入覆盖稍后的重置。
+  // 旧主进程仍保留渲染层的 PATCH 兜底。
   function persistWindowPos() {
     if (!window.petBridge || !window.petBridge.getPosition) return
+    var request = windowPositionWrite = { previous: positionOf(lastSnapshot) }
     window.petBridge.getPosition().then(function (pos) {
-      if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') return
-      fetch('/plugins/dsh-pet-remielle/config', {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ desktopX: pos.x, desktopY: pos.y }),
-      }).catch(function () {})
-    }).catch(function () {})
+      if (request !== windowPositionWrite) return
+      if (!Number.isFinite(pos?.x) || !Number.isFinite(pos?.y)) {
+        // 主进程写入被拒，下一步用最新宿主快照覆盖本次预览。
+        windowPosition = {}
+        request.failed = true
+        return
+      }
+      windowPosition = pos
+      if (!window.petBridge.syncPosition) return patchConfig({ desktopX: pos.x, desktopY: pos.y })
+    }).catch(function () {}).finally(function () { settleWindowPosition(request) })
   }
   function syncCursor() {
     // 按住期间保持握拳：快照 apply() 每次都会走到这里，不能无条件打回 grab。
@@ -839,6 +892,7 @@
       refreshBubbleArea()
     }
     dragState = null
+    syncWindowPosition(lastSnapshot)
     if (!menuOpen) setForceInteractive(false)
     syncCursor()
   }
@@ -860,7 +914,7 @@
     // 拖动采用主进程闭环绝对定位（光标 - 抓取偏移）：渲染层 screenX 在
     // Windows 显示缩放 ≠ 100% 时与 Electron 坐标存在换算差，增量式移动
     // 会累积成 pet 相对鼠标的持续漂移；这里只负责通知主进程重新对齐。
-    if (!dragState.locked && !lockedNow && window.petBridge && window.petBridge.dragMove) window.petBridge.dragMove()
+    if (dragState.moved && !dragState.locked && !lockedNow && window.petBridge && window.petBridge.dragMove) window.petBridge.dragMove()
   })
   window.addEventListener('pointerup', function (e) {
     if (e.button !== undefined && e.button !== 0) return
@@ -1321,6 +1375,7 @@
   function apply(snapshot) {
     if (!snapshot || snapshot.kind) return
     lastSnapshot = snapshot
+    syncWindowPosition(snapshot)
     // 网页端经宿主快照上报的当前会话；空串/缺失视为无（判空后回落 undefined）
     currentSessionId = snapshot.currentSessionId || undefined
     // 网页端上报的宿主主题（'dark' / 'light'）；缺失=没有网页在线或上报过期
@@ -1432,20 +1487,30 @@
     if (imgEl.complete && imgEl.naturalWidth > 0) reportViewReady()
   }
 
-  var source
+  var source, nextStateRequest = 0, appliedStateRequest = 0
   // ?client=pet：向宿主表明这是桌宠窗口的订阅（与 index.js streamClientOf
   // 的约定一致）——宿主据此把它排除在 session-action 重放计数之外，避免桌宠
   // 抢收导致"无网页在线"判定永远不成立。
   try { source = new EventSource('/plugins/dsh-pet-remielle/stream?client=pet') } catch (e) { /* fallback to polling */ }
   if (source) {
     source.onmessage = function (e) {
-      try { apply(JSON.parse(e.data)) } catch (err) { /* ignore malformed frame */ }
+      try {
+        var snapshot = JSON.parse(e.data)
+        if (!snapshot || snapshot.kind) return
+        appliedStateRequest = ++nextStateRequest
+        apply(snapshot)
+      } catch (err) { /* ignore malformed frame */ }
     }
   }
   function poll() {
+    var request = ++nextStateRequest
     fetch('/plugins/dsh-pet-remielle/state', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
-      .then(apply)
+      .then(function (snapshot) {
+        if (!snapshot || request < appliedStateRequest) return
+        appliedStateRequest = request
+        apply(snapshot)
+      })
       .catch(function () {})
   }
   setInterval(poll, 5000)
@@ -1622,28 +1687,6 @@
     commitVisual('scale', next)
   }, { passive: false })
 
-  // Remember the window position across restarts.
-  // 恢复优先级：宿主持久化（config.desktopX/desktopY，主进程建窗即定位）>
-  // localStorage 兜底（宿主持久化缺位时才有用，其存档落在 userData 且可能过期）。
-  // 主进程已按持久化坐标定位时绝不能再 moveTo，否则旧存档与宿主坐标打架。
-  var initialPosKnown = window.petBridge && window.petBridge.getInitialPosition
-    ? window.petBridge.getInitialPosition().catch(function () { return null })
-    : Promise.resolve(null)
-  initialPosKnown.then(function (pos) {
-    if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') return
-    try {
-      var saved = JSON.parse(localStorage.getItem('dsh-pet-window-pos') || 'null')
-      if (saved && typeof saved.x === 'number' && typeof saved.y === 'number') {
-        window.moveTo(saved.x, saved.y)
-        refreshBubbleArea()
-      }
-    } catch (e) { /* storage unavailable */ }
-  })
-  setInterval(function () {
-    try {
-      localStorage.setItem('dsh-pet-window-pos', JSON.stringify({ x: window.screenX, y: window.screenY }))
-    } catch (e) { /* storage unavailable */ }
-  }, 2000)
 </script>
 </body>
 </html>

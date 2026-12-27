@@ -2253,6 +2253,7 @@ function mountPet(ctx) {
   var currentSessionId = undefined
   // 每个网页标签页独立的上报身份：隐藏页清除当前会话时不能抹掉另一页的选择。
   var currentSessionClientId = 'pet-tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+  var pageSuspended = false
   var bubbleEls = new Map() // sessionId -> { node, title, detail }
   // 排序逻辑与桌面悬浮窗共用 src/session-order.cjs（构建时由 scripts/build-client.mjs
   // 拼接到本文件之前）：审批 > 计划审核 > 等待回答 > 完成卡 > attention > 当前会话 > stateRank > updatedAt。
@@ -2269,6 +2270,7 @@ function mountPet(ctx) {
   var requestClick = __order.createRequestClick(window, openSession)
   // 当前会话上报：fire-and-forget，宿主按标签页存内存并随下次快照带出（空串=清除）。
   function isForegroundSurface() {
+    if (pageSuspended) return false
     if (typeof document === 'undefined') return true
     if (document.visibilityState === 'hidden') return false
     return typeof document.hasFocus !== 'function' || document.hasFocus()
@@ -2304,8 +2306,7 @@ function mountPet(ctx) {
     if (disposed) return
     var body = JSON.stringify({ sessionId: '', clientId: currentSessionClientId })
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      navigator.sendBeacon(SESSION_CURRENT_ENDPOINT, new Blob([body], { type: 'application/json' }))
-      return
+      if (navigator.sendBeacon(SESSION_CURRENT_ENDPOINT, new Blob([body], { type: 'application/json' }))) return
     }
     fetch(SESSION_CURRENT_ENDPOINT, {
       method: 'POST',
@@ -2328,7 +2329,21 @@ function mountPet(ctx) {
       clearReportedCurrentSession()
     }
   }
-  window.addEventListener('pagehide', clearReportedCurrentSession)
+  function suspendReports() {
+    pageSuspended = true
+    clearReportedCurrentSession()
+    clearReportedHostTheme()
+  }
+  function restoreReports(event) {
+    if (disposed || (!pageSuspended && !event.persisted)) return
+    pageSuspended = false
+    // 从浏览器往返缓存恢复时，主题和当前主视图可能已经变化，不能只等下一次心跳。
+    try { hostColorScheme = colorScheme(optionalService('theme')?.getTheme?.()) } catch { hostColorScheme = '' }
+    trackHostTheme()
+    syncCurrentSession(true)
+  }
+  window.addEventListener('pagehide', suspendReports)
+  window.addEventListener('pageshow', restoreReports)
   window.addEventListener('beforeunload', clearReportedCurrentSession)
   window.addEventListener('blur', clearReportedCurrentSession)
   window.addEventListener('focus', onCurrentSessionFocus)
@@ -2339,7 +2354,14 @@ function mountPet(ctx) {
   // 组合：系统深色 + DSH 浅色主题）。宿主只存内存并随快照带出，本地上报本身
   // fire-and-forget，不触发广播。
   var reportedHostTheme = ''
+  var themeOff = null
+  var hostColorScheme = ''
+  function colorScheme(snapshot) {
+    var value = snapshot?.active?.colorScheme
+    return value === 'dark' || value === 'light' ? value : ''
+  }
   function currentHostTheme() {
+    if (hostColorScheme) return hostColorScheme
     var body = document.body
     if (!body || typeof body.hasAttribute !== 'function') return ''
     return body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light'
@@ -2357,7 +2379,7 @@ function mountPet(ctx) {
     }).catch(function () {})
   }
   function trackHostTheme() {
-    if (disposed) return
+    if (disposed || pageSuspended) return
     var theme = currentHostTheme()
     if (!theme || theme === reportedHostTheme) return
     reportedHostTheme = theme
@@ -2367,10 +2389,10 @@ function mountPet(ctx) {
   // 同 currentSession：页面被杀时不会执行，宿主侧另有 TTL 兜底。
   function clearReportedHostTheme() {
     if (disposed) return
+    reportedHostTheme = ''
     var body = hostThemeBody('')
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      navigator.sendBeacon(THEME_ENDPOINT, new Blob([body], { type: 'application/json' }))
-      return
+      if (navigator.sendBeacon(THEME_ENDPOINT, new Blob([body], { type: 'application/json' }))) return
     }
     fetch(THEME_ENDPOINT, {
       method: 'POST',
@@ -2380,22 +2402,34 @@ function mountPet(ctx) {
     }).catch(function () {})
   }
   function watchHostTheme() {
-    if (disposed || typeof MutationObserver !== 'function' || !document.body) return
+    if (disposed || !document.body) return
+    try {
+      var theme = clientService(ctx, 'theme')
+      if (theme?.getTheme && ctx.on) {
+        hostColorScheme = colorScheme(theme.getTheme())
+        themeOff = ctx.on('theme/change', function (snapshot) {
+          hostColorScheme = colorScheme(snapshot)
+          trackHostTheme()
+        })
+      }
+    } catch (e) { hostColorScheme = '' }
     trackHostTheme()
-    // 宿主切换主题 = body 上 data-ds-dark-theme 的增删，属性一抖就上报一次
-    hostThemeMutationObserver = new MutationObserver(trackHostTheme)
-    hostThemeMutationObserver.observe(document.body, {
-      attributes: true,
-      attributeFilter: ['data-ds-dark-theme'],
-    })
+    if (!hostColorScheme && typeof MutationObserver === 'function') {
+      hostThemeMutationObserver = new MutationObserver(trackHostTheme)
+      hostThemeMutationObserver.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['data-ds-dark-theme'],
+      })
+    }
     // 心跳续期：宿主侧上报值带 TTL（页面被强杀时 pagehide 不执行，靠 TTL 兜底），
     // 只在变化时上报会让 TTL 到期后桌面窗静默回落系统主题，与网页端又不同色。
     hostThemeHeartbeatTimer = window.setInterval(function () {
-      if (disposed) return
+      if (disposed || pageSuspended) return
       var theme = currentHostTheme()
       if (theme) sendHostTheme(theme)
+      // 与主题共享心跳。reportCurrentSession 会排除失焦、隐藏和全局面板。
+      if (currentSessionId) reportCurrentSession(currentSessionId)
     }, HOST_THEME_HEARTBEAT_MS)
-    window.addEventListener('pagehide', clearReportedHostTheme)
     window.addEventListener('beforeunload', clearReportedHostTheme)
   }
   var hostThemeMutationObserver = null
@@ -2468,11 +2502,13 @@ function mountPet(ctx) {
   }
 
   var stopHandoff = null
+  var stopPendingNavigation = null
   var clearWindowMarker = null
   var editEvents = ['input', 'change', 'drop']
   var pageEdited = false
   function cancelNavigation() {
     requestClick.cancel()
+    stopPendingNavigation?.()
     stopHandoff?.()
     clearWindowMarker?.()
   }
@@ -2637,18 +2673,58 @@ function mountPet(ctx) {
     }
     clearWindowMarker = clear
   }
-  function openSession(sessionId, completed) {
+  function openSession(sessionId, completed, retryUnavailable) {
     var workspace = optionalService('uiWorkspace')
-    if (!sessionId || typeof workspace?.openSession !== 'function') return false
+    if (!sessionId) return false
+    if (typeof workspace?.openSession !== 'function') {
+      retryUnavailable?.()
+      return false
+    }
     try {
       workspace.openSession(sessionId)
     } catch (e) {
-      console.warn('[dsh-pet-remielle] unable to open session', sessionId, e)
+      if (retryUnavailable && /^sessions\.retain: unknown session\b/.test(e?.message)) retryUnavailable()
+      else console.warn('[dsh-pet-remielle] unable to open session', sessionId, e)
       return false
     }
     // 导航请求发出后仍要等目标被主视图持有，才能确认已读。
     if (completed) acknowledgeCompletionAfterOpen(sessionId)
     return true
+  }
+  // 新页的第一条 SSE 可能早于工作区服务或会话目录。只等待普通导航，
+  // 不重放审批；下一次用户操作、页面离开或更晚的导航都终止等待。
+  function openDeliveredSession(sessionId, completed) {
+    var deadline = Date.now() + 5000
+    var timer, unsubscribe, trying
+    function stop() {
+      if (stopPendingNavigation !== stop) return
+      stopPendingNavigation = null
+      window.clearTimeout(timer)
+      unsubscribe?.()
+      window.removeEventListener('pagehide', stop)
+      window.removeEventListener('pointerdown', stop, true)
+      window.removeEventListener('keydown', stop, true)
+    }
+    function attempt() {
+      if (trying || stopPendingNavigation !== stop) return
+      if (disposed || Date.now() >= deadline) return stop()
+      window.clearTimeout(timer)
+      trying = true
+      var wait = false
+      openSession(sessionId, completed, function () { wait = true })
+      trying = false
+      if (!wait || stopPendingNavigation !== stop) return stop()
+      // 服务注入可能不触发 sessions.list 通知，定时器兼作兜底和超时清理。
+      timer = window.setTimeout(attempt, 200)
+    }
+    stopPendingNavigation = stop
+    attempt()
+    if (stopPendingNavigation !== stop) return
+    window.addEventListener('pagehide', stop)
+    window.addEventListener('pointerdown', stop, true)
+    window.addEventListener('keydown', stop, true)
+    unsubscribe = ctx.sessions?.list?.subscribe?.(attempt)
+    if (stopPendingNavigation !== stop) unsubscribe?.()
   }
   function pendingInteractionOf(sessionId) {
     try {
@@ -3139,7 +3215,7 @@ function mountPet(ctx) {
         var focusId = snapshot.focusId
         var focus = typeof focusId === 'string' && /^[0-9a-f]{16}$/.test(focusId)
         var onRestore = focus ? offerWindow(snapshot) : null
-        if (!onRestore) openSession(snapshot.sessionId, snapshot.completed === true)
+        if (!onRestore) openDeliveredSession(snapshot.sessionId, snapshot.completed === true)
         if (focus) markBrowserWindow(focusId, onRestore)
       }
       return
@@ -4072,7 +4148,8 @@ function mountPet(ctx) {
     disposed = true
     unsubscribeStatus?.()
     unsubscribeWorkspaces?.()
-    window.removeEventListener('pagehide', clearReportedCurrentSession)
+    window.removeEventListener('pagehide', suspendReports)
+    window.removeEventListener('pageshow', restoreReports)
     window.removeEventListener('beforeunload', clearReportedCurrentSession)
     window.removeEventListener('blur', clearReportedCurrentSession)
     window.removeEventListener('focus', onCurrentSessionFocus)
@@ -4086,8 +4163,8 @@ function mountPet(ctx) {
     document.removeEventListener('pointerdown', hidePetTipOnLeave, true)
     document.removeEventListener('visibilitychange', onCurrentSessionVisibilityChange)
     document.removeEventListener('DOMContentLoaded', watchHostTheme)
-    window.removeEventListener('pagehide', clearReportedHostTheme)
     window.removeEventListener('beforeunload', clearReportedHostTheme)
+    themeOff?.()
     if (hostThemeMutationObserver) {
       try { hostThemeMutationObserver.disconnect() } catch (e) { /* already disconnected */ }
       hostThemeMutationObserver = null

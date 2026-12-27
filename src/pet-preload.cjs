@@ -27,8 +27,12 @@ contextBridge.exposeInMainWorld('petBridge', {
   dragMove: () => ipcRenderer.send('drag-move'),
   dragEnd: () => ipcRenderer.send('drag-end'),
   getPosition: () => ipcRenderer.invoke('get-position'),
-  // 本窗是否已按宿主持久化坐标定位（null = 无，渲染层可走 localStorage 兜底）
+  // 本窗建窗时采用的宿主坐标。
   getInitialPosition: () => ipcRenderer.invoke('get-initial-position'),
+  // 同步宿主最新坐标。null 表示默认落点，只移动，不再回写配置。
+  syncPosition: (pos) => pos === null || (Number.isFinite(pos?.x) && Number.isFinite(pos?.y))
+    ? ipcRenderer.invoke('sync-position', pos && { x: Math.round(pos.x), y: Math.round(pos.y) })
+    : Promise.resolve(null),
   // 右键菜单「重置位置」：清宿主持久化坐标并把窗口搬回默认落点，resolve {x,y}
   resetPosition: () => ipcRenderer.invoke('reset-position'),
   // 右键菜单：工作区坐标 + 按包围盒扩窗，invoke 返回 {width,height,dx,dy}

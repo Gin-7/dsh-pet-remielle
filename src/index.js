@@ -1016,6 +1016,8 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       posGapX: config.posGapX ?? null,
       posAnchorY: config.posAnchorY ?? null,
       posGapY: config.posGapY ?? null,
+      desktopX: config.desktopX ?? null,
+      desktopY: config.desktopY ?? null,
       pics: activePetOf()?.pics ?? 0,
       state: source?.state ?? PetState.IDLE,
       mood: activePulse?.mood ?? source?.mood ?? '06',
@@ -2026,11 +2028,17 @@ function mount(ctx, config = {}, eventCtx = ctx) {
             logger, onExit: (owner, code, userClosed) => onDesktopExit(owner, code, userClosed, allowFetch),
             posX: settings.get().desktopX, posY: settings.get().desktopY,
           })
-          channel = openDesktopChannel((req, res) => {
+          const connect = () => openDesktopChannel((req, res) => {
             if (desktop !== window) return res.writeHead(404).end()
             if (req.url === OPEN_WEB_PATH) return openDshPage(res)
             return dispatchDesktopRoute(desktopRoutes, req, res)
           }, logger)
+          // 设置变更或热重载可能在 HMR 事务中启窗。监听器会把上下文传给之后的
+          // 每个请求，令独立的 settings.update 被误判为嵌套事务。沿用宿主
+          // watchConfig 的做法，仅在可用时让监听器脱离当前事务。
+          const executing = hostService(httpCtx, 'hmr')?.executing
+          channel = executing?.getStore?.() === true && typeof executing.exit === 'function'
+            ? executing.exit(connect) : connect()
           window.channel = channel
           desktop = window
           void channel.ready.then(() => {
