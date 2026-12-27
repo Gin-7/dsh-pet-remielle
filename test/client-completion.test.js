@@ -213,6 +213,24 @@ test('侧栏补卡保留普通和 fork 会话，过滤子代理、运行中和�
   assert.equal(refresh, undefined)
 })
 
+test('已读基线就绪后不再用侧栏旧状态补卡，旧宿主列表删行也立即撤卡', () => {
+  const rows = { done: { id: 'done' } }
+  const harness = createHarness('current', false, rows, true, {
+    'uiSession:sessionStatus': { getSnapshot: () => new Map([['done', { completionUnread: true }]]) },
+  })
+  harness.send({ ...base, sessions: [completed], readingReady: true })
+  harness.send({ ...base, sessions: [], readingReady: true })
+  harness.click(visibleDeck(harness).card)
+  assert.deepEqual(harness.opened, [])
+  harness.send(base)
+  assert.match(visibleDeck(harness).title, /未读/)
+  delete rows.done
+  harness.select('current')
+  harness.click(visibleDeck(harness).card)
+  assert.deepEqual(harness.opened, [])
+  harness.dispose()
+})
+
 test('侧栏补卡优先使用冒号服务，按会话首个工作区显示标题，改名与解除归属立即生效', () => {
   const cwd = 'D:\\work\\shared\\'
   const rows = { a: { id: 'a', cwd, updatedAt: 1 }, b: { id: 'b', cwd, updatedAt: 2 } }

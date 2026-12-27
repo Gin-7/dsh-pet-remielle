@@ -95,6 +95,66 @@ test('0.4 只清除确认删除的会话，批量清理冷读、活动卡和完�
   assert.equal(host.listeners.has('workspace/session-deleted'), false)
 })
 
+test('普通释放保留宿主未读，撤销、永久删除和关闭子代理时分别清理', async context => {
+  let stream
+  const child = { header: { id: 'child', origin: 'subagent' } }
+  const host = startHost(context, {
+    sessions: { get: id => id === 'child' ? child : session(id) },
+    sessionStatus: { follow(signal) {
+      return new ReadableStream({ start(controller) {
+        stream = controller
+        signal.addEventListener('abort', () => controller.close())
+      } })
+    } },
+  }, { includeSubagents: true })
+  assert.equal((await read(host)).readingReady, false)
+  stream.enqueue({ type: 'baseline', items: [
+    unread('read'), unread('child'), { ...unread('manual'), manualUnread: true, readTurn: 1 },
+  ] })
+  await nextTick()
+  const ids = async () => (await read(host)).sessions.map(card => card.targetSessionId).sort()
+  for (const id of ['read', 'manual', 'child']) host.listeners.get('session/disposed')(session(id))
+  assert.equal((await read(host)).readingReady, true)
+  assert.deepEqual(await ids(), ['child', 'manual', 'read'])
+  host.settings.update('', { includeSubagents: false })
+  assert.deepEqual(await ids(), ['manual', 'read'])
+  host.listeners.get('workspace/session-deleted')({ sessionIds: ['manual'] })
+  assert.deepEqual(await ids(), ['read'])
+  stream.enqueue({ type: 'changed', state: { ...unread('read'), readTurn: 1 } })
+  await nextTick()
+  assert.deepEqual(await ids(), [])
+})
+
+test('远端已读按回合清除耐久错误，保留手动未读和新回合', async context => {
+  let stream
+  const host = startHost(context, {
+    sessions: { get: session },
+    sessionStatus: { follow(signal) {
+      return new ReadableStream({ start(controller) {
+        stream = controller
+        signal.addEventListener('abort', () => controller.close())
+      } })
+    } },
+  })
+  stream.enqueue({ type: 'baseline', items: [] })
+  for (const id of ['error', 'max-tokens', 'interrupted']) {
+    const emit = host.listeners.get('session/event')
+    const change = async patch => {
+      stream.enqueue({ type: 'changed', state: { ...unread(id), failed: id === 'error', ...patch } })
+      await nextTick()
+      return (await read(host)).sessions.find(card => card.sessionId === id)?.state
+    }
+    start(host, id)
+    emit(session(id), { type: 'turn/end', data: { turn: 1, reason: { kind: id } } })
+    assert.equal(await change({ manualUnread: true, readTurn: 1 }), 'ERROR')
+    assert.equal(await change({ readTurn: 1 }), undefined)
+    emit(session(id), { type: 'turn/start', data: { turn: 2 } })
+    emit(session(id), { type: 'turn/end', data: { turn: 2, reason: { kind: id } } })
+    assert.equal(await change({ readTurn: 1 }), 'ERROR')
+    assert.equal(await change({ readTurn: 2, completedTurn: 2 }), undefined)
+  }
+})
+
 test('0.4 永久删除时丢弃尚未返回的冷读结果', async context => {
   const pending = Promise.withResolvers()
   const host = startHost(context, {

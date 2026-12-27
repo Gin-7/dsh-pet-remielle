@@ -837,7 +837,7 @@ export function dropSubagentCompletions(completionQueue, isSubagentSession) {
  * `petId` (the active pet) rides along so the client can resolve sticker
  * URLs; it resolves through the registry, not the raw config.
  */
-export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject }) {
+export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, isReadingReady }) {
   const petIdOf = typeof getPetId === 'function' ? getPetId : () => DEFAULT_PET_ID
   const bootIdOf = typeof getBootId === 'function' ? getBootId : () => undefined
   const webClientsOf = typeof getWebClients === 'function' ? getWebClients : () => 0
@@ -885,7 +885,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
     const sessions = stateEntries.map((entry) => {
       if (activePulse && activePulse.sessionId === entry.sessionId) {
         pulseMatched = true
-        if (entry.phase === 'computer-use') return withTitle(entry)
+        if (entry.state === PetState.WAITING) return withTitle(entry)
         return withTitle({
           ...entry,
           state: activePulse.state,
@@ -991,6 +991,8 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       // 网页端订阅者数（不含桌宠窗）：桌面端据此判断「有没有网页开着」，
       // 待机气泡不再重复打开系统浏览器。
       webClients: webClientsOf(),
+      // 已有完整的官方已读基线时，网页不得从滞后的侧栏再次合成宿主已撤下的卡片。
+      readingReady: isReadingReady?.() === true,
       desktopMode: config.desktopMode === true,
       // 没有任何可显示宠物时 activePetId 为 null（resolveActive 的约定）：
       // 快照带 petId=undefined（JSON 序列化省略），客户端据此整体隐藏桌宠。
@@ -1423,6 +1425,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   let reportedHostThemeAt = 0
   // Completed turns stay visible until the user opens their conversation.
   const completionQueue = new Map()
+  let readingReady = false
   // 事件流里见过并被判定为子会话的 sessionId。关掉「响应子 Agent」时据此清掉队列里的
   // 残留完成卡——不能靠 live Session 判断：短命子会话往往在关开关前就已 dispose。
   const subagentSessionIds = new Set()
@@ -1447,25 +1450,26 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       }
       // The durable state beneath the overlay: after the pulse expires the
       // pet falls back to what the reducer remembered at pulse time.
+      const resumed = reducer.sessions.get(reducer.selectedSessionId)
       latest = {
         protocolVersion: message.protocolVersion,
         kind: PetMessageKind.STATE,
         timestamp: Date.now(),
-        sessionId: message.sessionId,
+        sessionId: resumed?.id ?? message.sessionId,
         state: message.resumeState ?? PetState.IDLE,
         mood: message.resumeMood ?? '06',
-        phase: message.phase ?? 'pulse-end',
+        phase: resumed?.payload.phase ?? 'pulse-end',
         message: message.resumeMessage ?? '蕾米埃尔待机中~',
         detail: message.resumeDetail ?? 'DSH',
-        task: latest.task,
-        progress: latest.progress,
-        project: latest.project,
+        task: resumed?.task,
+        progress: resumed?.progress,
+        project: resumed?.project,
       }
       return
     }
     if (message.kind === PetMessageKind.TASK) {
       // Attach task/progress to the durable state snapshot.
-      latest = { ...latest, task: message.task, progress: message.progress, project: message.project }
+      latest = { ...latest, task: message.task, progress: message.progress, project: message.project, detail: message.detail }
       return
     }
     if (message.kind === PetMessageKind.STATE) {
@@ -1531,8 +1535,14 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     } catch { /* 工作区服务尚未就绪 */ }
   }
   const computerRequests = new Set()
+  // Agent 与 Session 共用 id。通用暂停只覆盖运行态，不能推断它是审批或提问。
+  const pauses = new Map()
+  const withPause = entry => {
+    if (!pauses.has(entry.sessionId) || (entry.state !== PetState.THINKING && entry.state !== PetState.WORKING)) return entry
+    return { ...entry, state: PetState.WAITING, mood: '05', phase: 'paused', message: '任务已暂停', attention: true }
+  }
   const visibleStates = () => {
-    const states = reducer.states()
+    const states = reducer.states().map(withPause)
     if (!computerRequests.size) return states
     const byId = new Map(states.map(entry => [entry.sessionId, entry]))
     for (const request of computerRequests) {
@@ -1546,7 +1556,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     return [...byId.values()]
   }
   const serveState = createStateSnapshot({
-    getLatest: () => latest,
+    getLatest: () => withPause(latest),
     getPulse: () => pulse,
     getConfig: settingsNow,
     getPetId: () => registry.activePetId,
@@ -1556,6 +1566,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getActivePet: () => registry.pets.find((pet) => pet.id === registry.activePetId),
     getStates: visibleStates,
     getCompletions: () => [...completionQueue.values()],
+    isReadingReady: () => readingReady,
     getCurrent: () => currentSessionNow(),
     getTheme: () => (Date.now() - reportedHostThemeAt < HOST_THEME_TTL_MS ? reportedHostTheme : ''),
     getSessionTitle: (sessionId) => readSessionTitle(ctx, sessionId),
@@ -1585,9 +1596,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
 
   // Observe every DSH session. Loader entries may live inside a scoped
   // composition, so use the unscoped root bus and dispose explicitly.
-  // 完成提醒的清理不依赖 reducer 的“选中渲染”：会话重新开工或被销毁时，
-  // 直接在这里清队列——否则存在更高优先级锚点遮蔽时，旧完成卡会在中止轮次后复活；
-  // one-shot 子 Agent 完成即销毁的场景下绿点也会永久残留。
+  // 会话重新开工或永久删除时直接清队列，普通释放保留宿主确认的未读。
+  // 这些变更需要独立广播，因为后台卡片可能不会触发选中会话的渲染。
   const completionSessionIdOf = (session) => {
     const id = String(session?.header?.id ?? session?.id ?? '')
     return id || null
@@ -1602,6 +1612,35 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   const notifyQuestions = () => {
     try { hub.broadcast() } catch { logger.warn?.('电脑操作提醒刷新失败') }
   }
+  const watchdog = createTurnWatchdog({ signal: ctx.fiber?.signal })
+  const offPaused = eventCtx.on('agent/paused', ({ agent, id }) => {
+    const sessionId = agent?.id ?? completionSessionIdOf(agent?.session)
+    if (!sessionId || !id) return
+    const active = pauses.get(sessionId)
+    if (active) {
+      active.add(id)
+      return
+    }
+    pauses.set(sessionId, new Set([id]))
+    watchdog.feed(sessionId)
+    hub.broadcast()
+  }, { global: true })
+  const offResumed = eventCtx.on('agent/resumed', ({ agent, id }) => {
+    const sessionId = agent?.id ?? completionSessionIdOf(agent?.session)
+    const active = pauses.get(sessionId)
+    // 取消也只结束对应的暂停，最后一个等待结束后重新计时。
+    if (!active?.delete(id) || active.size) return
+    pauses.delete(sessionId)
+    watchdog.feed(sessionId)
+    hub.broadcast()
+  }, { global: true })
+  const offAgentDisposed = eventCtx.on('agent/disposed', ({ agent }) => {
+    const sessionId = agent?.id ?? completionSessionIdOf(agent?.session)
+    // Agent 可能早于 session/disposed 消失，缺少 turn/end 的卡仍需复核。
+    if (reducer.sessions.get(sessionId)?.turnActive) watchdog.feed(sessionId)
+    else watchdog.end(sessionId)
+    if (pauses.delete(sessionId)) hub.broadcast()
+  }, { global: true })
   const offQuestions = eventCtx.on('user-questions/request', async (request, next) => {
     const message = request.questions?.length === 1 && computerRequestMessage(request.questions[0])
     const session = request.agent?.session
@@ -1613,6 +1652,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       watchdog.feed(sessionId)
       notifyQuestions()
     }
+    watchdog.feed(sessionId)
     computerRequests.add(reminder)
     request.signal?.addEventListener('abort', remove, { once: true })
     try {
@@ -1658,7 +1698,9 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           subagentSessionIds.delete(sessionId)
           changed = true
         }
-        if (failed) dismissErrorIfNeeded(sessionId)
+        // DSH 仅把 error 标为 failed，max-tokens 和 interrupted 同样会生成耐久错误卡。
+        // 前面的回合检查排除了旧记录，dismissError 不会清掉审批或工具报错脉冲。
+        dismissErrorIfNeeded(sessionId)
         continue
       }
       let session = ctx.sessions?.get?.(sessionId)
@@ -1689,9 +1731,20 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       })
       changed = true
     }
+    if (baseline && !readingReady) {
+      readingReady = true
+      changed = true
+    }
     if (changed) hub.broadcast()
   }
-  ctx.inject?.(['sessionStatus'], scope => followSessionReading(scope, syncReading, logger))
+  ctx.inject?.(['sessionStatus'], scope => {
+    scope.effect(() => () => {
+      if (!readingReady) return
+      readingReady = false
+      hub.broadcast()
+    })
+    followSessionReading(scope, syncReading, logger)
+  })
   // timed 提问：阻塞式 schema 不会进 userQuestions 投影，只有 timed 模式在前台
   // 等待结束后仍可回答，投影里保留 state==='continued' 的条目。未挂载投影服务时跳过。
   const syncAnswerable = (session) => {
@@ -1701,11 +1754,47 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     if (typeof read !== 'function') return []
     let active
     try {
-      active = read.call(projections, session, ['userQuestions'])?.values?.userQuestions?.active
+      const snapshot = read.call(projections, session, ['userQuestions'])
+      if (snapshot?.meta?.userQuestions?.error) return []
+      active = snapshot?.values?.userQuestions?.active
     } catch { return [] }
     const continued = Array.isArray(active) ? active.filter((entry) => entry?.state === 'continued') : []
     return reducer.syncAnswerable(session, continued)
   }
+  // 回合是否打开由 Agent 和边界决定，提问和待办各自恢复。已结束回合可能仍留有旧清单。
+  const restoreActiveTurns = sessions => {
+    const projections = hostService(eventCtx, 'sessionProjections') ?? hostService(ctx, 'sessionProjections')
+    try { sessions ??= ctx.sessions?.list?.() ?? [] } catch { return }
+    const agents = hostService(ctx, 'agents')
+    for (const session of sessions) {
+      const id = completionSessionIdOf(session)
+      if (!id || (!reducer.includeSubagents && isSubagent(session))) continue
+      const record = reducer.sessions.get(id)
+      if (record && !record.turnActive && record.state !== PetState.IDLE) continue
+      let boundary, snapshot
+      try {
+        if (!record?.turnActive) {
+          if (agents?.get?.(id)?.status !== 'running') continue
+          boundary = agents.turnBoundaryOf(session)
+          if (boundary?.openTurnStartSeq == null || !Number.isInteger(boundary.lastTurn)
+            || boundary.lastTurn <= (record?.turn ?? -1)) continue
+        }
+      } catch { continue }
+      if (boundary) {
+        if (isSubagent(session)) subagentSessionIds.add(id)
+        watchdog.feed(id)
+        const start = { type: 'turn/start', seq: boundary.openTurnStartSeq, data: { turn: boundary.lastTurn } }
+        for (const message of reducer.handle(session, start)) onMessage(message)
+      }
+      for (const message of syncAnswerable(session)) onMessage(message)
+      try { snapshot = projections?.getProjections?.(session, ['todos']) } catch { continue }
+      const todos = snapshot?.values?.todos
+      if (snapshot?.meta?.todos?.error || (todos !== null && !Array.isArray(todos))) continue
+      const replace = { type: 'todo/write', data: { todos: todos ?? [] } }
+      for (const message of reducer.handle(session, replace)) onMessage(message)
+    }
+  }
+  restoreActiveTurns()
   const offEvent = eventCtx.on('session/event', (session, event) => {
     const eventType = String(event?.type ?? '')
     // 子会话 id 记账：供「响应子 Agent」关闭时清理残留完成卡（见 subagentSessionIds）。
@@ -1716,10 +1805,14 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     // 看门狗活跃度：任何事件都刷新该会话的「最近活动」时间戳；
     // turn/end 已收尾回合，条目随之移除，不再参与悬挂判定。
     const sessionId = completionSessionIdOf(session)
-    const clearedQuestion = (eventType === 'turn/end' || eventType === 'turn/start') && clearComputerRequests(sessionId)
+    const boundary = eventType === 'turn/end' || eventType === 'turn/start'
+    if (!boundary && !reducer.sessions.has(sessionId)) restoreActiveTurns([session])
+    const clearedQuestion = boundary && clearComputerRequests(sessionId)
+    const clearedPause = boundary && pauses.delete(sessionId)
     if (eventType === 'turn/end') watchdog.end(sessionId)
     else watchdog.feed(sessionId)
-    if (eventType === 'turn/start' && pulse?.sessionId === sessionId) pulse = null
+    if (pulse?.sessionId === sessionId
+      && (eventType === 'turn/start' || (eventType === 'todo/write' && pulse.state === PetState.ERROR))) pulse = null
     if (eventType === 'turn/start' || eventType === 'tool/call') dropCompletion(session)
     const outgoing = [...reducer.handle(session, event), ...syncAnswerable(session)]
     const currentFailed = eventType === 'turn/end'
@@ -1729,14 +1822,19 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     // 失败发生时人已经在这个对话里：当场已读，不进粉圈提醒。
     if (currentFailed) outgoing.push(...reducer.dismissError(sessionId))
     for (const message of outgoing) onMessage(message)
-    if (outgoing.length || currentFailed || clearedQuestion || eventType === 'session/title'
+    if (outgoing.length || currentFailed || clearedQuestion || clearedPause
+      || eventType === 'todo/write' || eventType === 'session/title'
       || eventType === 'approval/asked' || eventType === 'approval/decided') hub.broadcast()
   }, { global: true })
-  const disposeSession = (sessionId) => {
+  const disposeSession = (sessionId, deleted = false) => {
     if (!sessionId) return
     clearComputerRequests(sessionId)
-    completionQueue.delete(sessionId)
-    subagentSessionIds.delete(sessionId)
+    pauses.delete(sessionId)
+    // 普通释放只结束内存中的运行态。官方未读记录仍属于持久会话，保留子代理标记供开关过滤。
+    if (deleted || !completionQueue.get(sessionId)?.fromReading) {
+      completionQueue.delete(sessionId)
+      subagentSessionIds.delete(sessionId)
+    }
     if (pulse?.sessionId === sessionId) pulse = null
     watchdog.end(sessionId)
     for (const message of reducer.disposeSession({ id: sessionId })) onMessage(message)
@@ -1751,42 +1849,43 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       if (readingSessionId === id) readingSessionId = undefined
       currentSessionStore.discard(id)
       pendingActions.discard(id)
-      disposeSession(id)
+      disposeSession(id, true)
     }
     hub.broadcast()
   }, { global: true })
   const offStream = eventCtx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (frame?.type !== 'chunk' || !agent?.session) return
-    watchdog.feed(completionSessionIdOf(agent.session))
+    const sessionId = completionSessionIdOf(agent.session)
+    if (!reducer.sessions.has(sessionId)) restoreActiveTurns([agent.session])
+    watchdog.feed(sessionId)
     const outgoing = reducer.handle(agent.session, { type: 'assistant/chunk', data: { chunk: frame.chunk } })
     for (const message of outgoing) onMessage(message)
     if (outgoing.length) hub.broadcast()
   }, { global: true })
 
-  // Turn 悬挂看门狗：GUI 强杀会话时 DSH 不向 live 总线补发 turn/end（仅
-  // 冷读日志时 repair），事件流戛然而止，reducer 永远停在 THINKING「分析阶段」。
-  // 每 30 秒扫描一次：THINKING/WORKING 的会话超过 3 分钟无任何事件，即合成
-  // turn/end{kind:'aborted'} 复用现有收尾路径回 IDLE「已停止」（不传 seq，
-  // record.lastSeq 保持不变；stopped 文案种子经 status-copy 的 seedNumber 稳定回落）。
-  // WAITING/ERROR 可合法等待很久（审批/等待回答），不判悬挂。
-  // turn 序号硬编码 0 是安全的：reducer 的 aborted 分支只读 reason.kind、
-  // 不校验 turn 序号（见 pet-reducer.js 的 turn/end 分支）。
-  const watchdog = createTurnWatchdog()
+  // 强杀可能不广播 turn/end。只在本地收起失联卡片，绝不终止宿主的实际任务。
+  const retireStalledTurn = sessionId => {
+    const record = reducer.sessions.get(sessionId)
+    if (!record) return
+    logger.info?.('dsh-pet-remielle: 收起长时间无事件的空闲会话')
+    const session = { header: { id: sessionId, origin: record.subagent ? 'subagent' : undefined } }
+    for (const message of reducer.handle(session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })) {
+      onMessage(message)
+    }
+    hub.broadcast()
+  }
   const watchdogTimer = setInterval(() => {
     for (const sessionId of watchdog.tick(visibleStates())) {
-      watchdog.end(sessionId)
-      logger.info?.(`dsh-pet-remielle: turn hung with no events, force-ending session ${sessionId} as aborted`)
-      for (const message of reducer.handle(
-        { header: { id: sessionId } },
-        { type: 'turn/end', data: { turn: 0, reason: { kind: 'aborted' } } },
-      )) {
-        onMessage(message)
-        hub.broadcast()
-      }
+      if (ctx.fiber?.signal?.aborted) return
+      const service = hostService(ctx, 'sessionController')
+      const verify = () => watchdog.verify(sessionId, service, retireStalledTurn)
+      const task = ctx.fiber?.task ? ctx.fiber.task(verify) : verify()
+      task.catch(() => logger.warn?.('刷新超时会话失败'))
     }
   }, TURN_WATCHDOG_INTERVAL_MS)
   watchdogTimer.unref?.() // 双保险：即使宿主未走下方 dispose 钩子也不阻止进程退出
 
+  let enabled = base.enabled
   const unwatch = settings.watch((next) => {
     const includeSubagents = next.includeSubagents === true
     const wasIncluding = reducer.includeSubagents === true
@@ -1796,10 +1895,13 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     }
     // 开关由开转关：队列里此前入队的子会话完成卡要一起撤掉（网页端过滤只管合成卡）。
     if (wasIncluding && !includeSubagents) {
+      for (const id of subagentSessionIds) watchdog.end(id)
       if (dropSubagentCompletions(completionQueue, (sessionId) => subagentSessionIds.has(sessionId))) {
         hub.broadcast()
       }
     }
+    if ((!enabled && next.enabled) || (!wasIncluding && includeSubagents)) restoreActiveTurns()
+    enabled = next.enabled
     // 用量模式切换时使余额缓存失效，下次请求立即按新模式计算
     const mode = normalizeUsageMode(next.usageMode)
     if (mode !== usageModeNow) {
@@ -2265,6 +2367,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       httpCtx.effect(
         () => registerRoute({ kind: 'exact', path: STREAM_ENDPOINT, handler: async (req, res) => {
           if (!localOnly(req, res)) return
+          restoreActiveTurns()
           sseHeaders(res)
           // 订阅者类型入 hub：?client=pet（桌宠窗口）不参与 delivered 计数，
           // 否则它常驻订阅会让 session-action 永远“已送达”，暂存兜底成死代码。
@@ -2472,6 +2575,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
 
   ctx.effect(() => () => {
     clearInterval(watchdogTimer)
+    watchdog.dispose()
+    pauses.clear()
+    offPaused?.()
+    offResumed?.()
+    offAgentDisposed?.()
     clearImmediate(workspaceRefresh)
     offWorkspace?.()
     offEvent?.()
