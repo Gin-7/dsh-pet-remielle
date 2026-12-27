@@ -380,13 +380,13 @@ test('桌面窗以宿主坐标为准，忽略本地旧缓存和落后于 SSE 的
     moveTo: () => changes.push('legacy'),
   })
   view.__petBalance = { setEnabled: (...args) => enabled.push(args), init() {} }
-  const saved = { desktopX: 50, desktopY: -80, hidden: true, showBubbleUsage: true }
+  const saved = { desktopX: 50, desktopY: -80, hidden: true, showBubbleUsage: true, balanceRevision: 11 }
   const reset = { ...saved, desktopX: null, desktopY: null }
   const send = snapshot => view.source.onmessage({ data: JSON.stringify(snapshot) })
   send(reset)
   finishPoll({ ok: true, json: async () => saved })
   await setImmediate()
-  assert.deepEqual(enabled, [[true]])
+  assert.deepEqual(enabled, [[true, 11]])
   assert.deepEqual(changes, [])
   assert.deepEqual(storage, ['dsh-pet-window-pos'])
   send(saved)

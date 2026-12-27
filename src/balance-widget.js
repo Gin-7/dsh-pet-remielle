@@ -28,11 +28,12 @@
   var usageMode = 'ledger'
   var state = { balance: null, currency: 'CNY', todayUsage: null, isPeak: false, status: 'loading', message: '', usageError: '' }
   var shown = null
-  var busy = false
+  var pending = null
   var animId = null
   var mode = 'status' // 'status' | 'balance' | 'random'
   var pollTimer = null
-  var polling = true
+  var polling = null
+  var revision
   var listeners = []
 
   // ---- helpers ----
@@ -59,8 +60,20 @@
     return state.isPeak ? '#e0433f' : '#2fa24c'
   }
 
+  function currencyOrder(values) {
+    var codes = Object.keys(values).sort()
+    var primary = codes.indexOf(state.currency)
+    if (primary > 0) codes.unshift(codes.splice(primary, 1)[0])
+    return codes
+  }
+
   function emitBalance(amount) {
     var used = state.todayUsage !== null && state.todayUsage !== undefined ? fmt(state.todayUsage, state.currency) : '--'
+    if (state.usageByCurrency) {
+      used = currencyOrder(state.usageByCurrency).map(function (code) {
+        return fmt(state.usageByCurrency[code], code)
+      }).join(' / ')
+    }
     var detail = '今日已用 ' + used
     var period = periodText()
     var color = periodColor()
@@ -68,6 +81,9 @@
     if (state.status === 'error' && state.message) {
       period = '获取失败'
       color = '#c0392b'
+    } else if (state.status === 'stale') {
+      period = '上次余额'
+      color = '#b26a00'
     } else if (state.usageError) {
       // 余额正常、但实时用量令牌被拒时，usageMode 已回落记账；把这件事说出来，
       // 否则用户只看到一个「今日已用」数字，不知道它不是实时的。
@@ -77,7 +93,7 @@
     emit({
       kind: 'balance',
       label: 'DeepSeek 余额',
-      amount: amount !== undefined ? fmt(amount, state.currency) : fmt(shown, state.currency),
+      amount: fmt(amount !== undefined ? amount : shown, state.currency) + (state.otherBalances || ''),
       detail: detail,
       period: period,
       color: color,
@@ -112,9 +128,27 @@
   }
 
   // ---- refresh ----
+  function clearAmounts() {
+    if (animId) cancelAnimationFrame(animId)
+    animId = null
+    shown = state.balance = state.todayUsage = null
+    state.usageByCurrency = null
+    state.otherBalances = ''
+    state.usageError = ''
+  }
+
+  function resetBalance() {
+    if (pending) pending.controller?.abort()
+    pending = null
+    clearAmounts()
+    state.status = 'loading'
+    state.message = ''
+    if (mode === 'balance') emitBalance(null)
+  }
+
   function refresh(manual) {
-    if (busy) return
-    busy = true
+    if (!polling) return
+    if (pending) return pending.promise
     if (manual || state.balance === null) state.status = 'loading'
     var ctrl = null
     var timer = null
@@ -122,21 +156,35 @@
       ctrl = new AbortController()
       timer = setTimeout(function () { try { ctrl.abort() } catch (e) {} }, FETCH_TIMEOUT_MS)
     } catch (e) {}
-    fetch(BALANCE_URL, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
-      .then(function (r) { return r.json() })
+    var request = pending = { controller: ctrl }
+    request.promise = fetch(BALANCE_URL, { method: manual ? 'POST' : 'GET', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        // 宿主鉴权层可在请求到达插件前直接拒绝，此时响应不一定是 JSON。
+        if (r.status === 401 || r.status === 403) return { ok: false, code: 'HTTP', transient: false }
+        return r.json()
+      })
       .then(function (data) {
+        if (pending !== request) return
         if (data && data.ok) {
           var nb = Number(data.totalBalance)
           var nc = String(data.currency || 'CNY')
-          var changed = state.balance !== null && (nb !== state.balance || nc !== state.currency)
+          // 不在来源或币种之间插值，避免把上一个账户的数字短暂标成新币种。
+          if (state.source !== data.balanceSource || nc !== state.currency) clearAmounts()
+          var changed = state.balance !== null && nb !== state.balance
+          state.source = data.balanceSource
           state.balance = nb
           state.currency = /^[A-Z]{3}$/.test(nc) ? nc : 'CNY'
+          state.otherBalances = currencyOrder(data.balances || {}).filter(function (code) {
+            return code !== state.currency
+          }).map(function (code) { return ' / ' + fmt(data.balances[code], code) }).join('')
           state.message = ''
           state.usageError = data.usageError ? String(data.usageError) : ''
           state.todayUsage = data.todayUsage !== undefined ? data.todayUsage : null
+          state.usageByCurrency = data.usageByCurrency || null
           state.isPeak = !!data.isPeak
-          state.status = 'ok'
-          if (changed && (manual || mode !== 'status')) {
+          // 宿主可能在临时故障时返回上次成功的完整快照，金额可用但时段可能已过。
+          state.status = data.stale ? 'stale' : 'ok'
+          if (changed && mode === 'balance') {
             animateAmount(shown, nb, nc)
           } else if (changed) {
             shown = nb
@@ -145,6 +193,8 @@
           }
           if (mode === 'balance') emitBalance(shown)
         } else {
+          // 明确拒绝或凭据消失时不能沿用旧金额，瞬时网络故障仍允许使用最近一次值。
+          if (data && (data.code === 'NO_KEY' || data.code === 'SUPERSEDED' || data.transient === false)) clearAmounts()
           state.status = 'error'
           state.usageError = ''
           state.message = (data && data.error) ? String(data.error) : '获取失败'
@@ -152,53 +202,73 @@
         }
       })
       .catch(function () {
+        if (pending !== request) return
         state.status = 'error'
         state.message = '获取失败'
         if (mode === 'balance') emitBalance(shown)
       })
       .finally(function () {
-        busy = false
+        if (pending === request) pending = null
         if (timer) clearTimeout(timer)
       })
+    return request.promise
+  }
+
+  function setEnabled(on, nextRevision) {
+    // Web 与独立桌面窗共用快照；首次快照建立基准，重复帧和迟到帧不重复查询。
+    if (!on && nextRevision === undefined) revision = undefined // 同一页重挂载时恢复新宿主的计数
+    var changed = false
+    if (Number.isSafeInteger(nextRevision)) {
+      if (revision !== undefined && nextRevision < revision) return
+      changed = revision !== undefined && nextRevision !== revision
+      revision = nextRevision
+    }
+    var next = on === true
+    if (next === polling && !changed) return
+    if (!next || changed) resetBalance()
+    polling = next
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+    if (polling) {
+      refresh(false)
+      pollTimer = setInterval(function () { refresh(false) }, REFRESH_MS)
+    }
   }
 
   // ---- public API ----
   window.__petBalance = {
     init: function (modeArg) {
       usageMode = modeArg === 'token' ? 'token' : 'ledger'
-      refresh(false)
+      if (polling === null) setEnabled(true)
+      else refresh(false)
     },
     setUsageMode: function (m) {
       var next = m === 'token' ? 'token' : 'ledger'
       if (next === usageMode) return
       usageMode = next
+      resetBalance()
       refresh(false)
     },
     /** 用量子开关关闭时停掉 60s 轮询，开启时恢复（立即拉一次）。 */
-    setEnabled: function (on) {
-      var next = on === true
-      if (next === polling) return
-      polling = next
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
-      if (polling) {
-        refresh(false)
-        pollTimer = setInterval(function () { refresh(false) }, REFRESH_MS)
-      }
-    },
+    setEnabled: setEnabled,
     /** Switch to balance mode for page-based navigation. */
     showBalance: function () {
       mode = 'balance'
       emitBalance(shown)
-      refresh(false)
+      if (polling === null) setEnabled(true)
+      else refresh(false)
     },
     /** Switch back to status mode. */
     showStatus: function () {
       mode = 'status'
+      if (animId) cancelAnimationFrame(animId)
+      animId = null
+      shown = state.balance
       emit({ kind: 'status' })
     },
     /** 外部事件（账号过期等）触发时立即拉一次，不必等下一轮 60s 轮询。 */
-    refresh: function () {
-      refresh(true)
+    refresh: function (options) {
+      if (options?.accountChanged) resetBalance()
+      return refresh(true)
     },
     subscribe: function (cb) {
       listeners.push(cb)
@@ -209,6 +279,4 @@
     },
     fmt: fmt,
   }
-
-  pollTimer = setInterval(function () { refresh(false) }, REFRESH_MS)
 })()

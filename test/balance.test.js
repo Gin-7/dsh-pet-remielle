@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { createBalanceService } from '../src/balance.js'
+import { BALANCE_ENDPOINT, STATE_ENDPOINT } from '../src/index.js'
+import { invoke, startHost } from './helpers/host.mjs'
 
 const json = (body) => ({ ok: true, status: 200, json: async () => body })
 const balanceOf = (amount, currency = 'CNY') => json({
@@ -16,14 +18,22 @@ function costs(...amounts) {
   return json({ data: { biz_data: { data } } })
 }
 
-function fixture(context, { balance, usage, ...options }) {
+function tempHome(context, withHoliday = false) {
   const dshHome = mkdtempSync(join(tmpdir(), 'pet-balance-'))
   const ledger = join(dshHome, '.dshp-usage.json')
+  const holiday = join(dshHome, '.dshp-holidays-2026.json')
+  if (withHoliday) writeFileSync(holiday, JSON.stringify({ fetchedAt: Date.now(), dates: [] }))
   context.after(() => {
+    if (withHoliday) rmSync(holiday, { force: true })
     rmSync(ledger, { force: true })
     rmdirSync(dshHome)
   })
-  const service = createBalanceService({
+  return { dshHome, ledger }
+}
+
+function fixture(context, { balance, usage, ...options }) {
+  const { dshHome, ledger } = tempHome(context)
+  const restart = () => createBalanceService({
     dshHome,
     resolveCredential: async (name) => name === 'DEEPSEEK_API_KEY' ? { value: 'test-key' } : null,
     async fetchImpl(url, init) {
@@ -34,12 +44,190 @@ function fixture(context, { balance, usage, ...options }) {
     },
     ...options,
   })
+  const service = restart()
   function refresh(mode = 'ledger') {
     service.invalidate()
     return service.getBalance(mode)
   }
-  return { ...service, ledger, refresh }
+  return { ...service, ledger, refresh, restart }
 }
+
+test('账号切换时拒绝迟到余额，不重复查询新账号，也不把余额差记成消费', async (context) => {
+  const old = Promise.withResolvers()
+  const next = Promise.withResolvers()
+  const replies = [100, old.promise, next.promise, 19]
+  const service = fixture(context, {
+    async getAccountBalance() { return { totalBalance: await replies.shift() } },
+  })
+  const read = () => service.getBalance('ledger', { fresh: true })
+  assert.equal((await read()).totalBalance, 100)
+  const previous = read()
+  service.invalidate({ accountChanged: true })
+  const current = read()
+  old.resolve(72)
+  assert.equal((await previous).code, 'SUPERSEDED')
+  assert.equal(JSON.parse(readFileSync(service.ledger)).lastBalance, null, '迟到请求不能复活已清除的基线')
+  const concurrent = read()
+  next.resolve(20)
+  assert.equal((await current).todayUsage, 0)
+  assert.equal((await concurrent).totalBalance, 20)
+  assert.equal((await service.getBalance('ledger')).totalBalance, 20)
+  assert.equal((await read()).todayUsage, 1)
+})
+
+test('同币种保留当日累计，来源切换、换号后立即重启和旧账本迁移都先建立基线', async context => {
+  let amount = 100
+  let api = 5
+  const service = fixture(context, {
+    getAccountBalance: async () => amount == null ? { status: 'failed' } : { totalBalance: amount },
+    balance: () => balanceOf(api),
+  })
+  await service.refresh()
+  const old = JSON.parse(readFileSync(service.ledger))
+  writeFileSync(service.ledger, JSON.stringify({ date: old.date, todayUsage: 2, lastBalance: 200 }))
+  for (const [account, key, expected] of [[100, 5, 2], [98, 5, 4], [null, 5, 4], [null, 4, 5], [98, 4, 5], [97, 4, 6]]) {
+    amount = account
+    api = key
+    assert.equal((await service.refresh()).todayUsage, expected)
+  }
+  service.invalidate({ accountChanged: true })
+  const cleared = JSON.parse(readFileSync(service.ledger))
+  assert.equal(cleared.lastBalance, null)
+  assert.equal(cleared.lastBalances, undefined)
+  amount = 20
+  const restarted = service.restart()
+  assert.equal((await restarted.getBalance('ledger')).todayUsage, 6)
+  amount = 18
+  assert.equal((await restarted.getBalance('ledger', { fresh: true })).todayUsage, 8)
+})
+
+test('DSH 钱包只在同币种合并充值和赠金，追踪各自的用量，实时费用使用人民币', async context => {
+  const wallet = (currency, amount) => ({ currency, balance: String(amount) })
+  let value = [wallet('USD', 20), wallet('CNY', 100)]
+  let bonusWallets = [wallet('CNY', 1), wallet('USD', 2)]
+  const service = fixture(context, {
+    getAccountBalance: () => ({ status: 'ready', value, bonusWallets }),
+    getAccountPlatformToken: () => 'fixture', usage: () => costs('3.75'),
+  })
+  const first = await service.refresh()
+  assert.equal(first.currency, 'CNY')
+  assert.equal(first.totalBalance, 101)
+  assert.deepEqual(first.balances, { CNY: 101, USD: 22 })
+  value = [wallet('CNY', 98), wallet('USD', 15)]
+  assert.deepEqual((await service.refresh()).usageByCurrency, { CNY: 2, USD: 5 })
+  value = [wallet('USD', 14)]
+  bonusWallets = [wallet('USD', 2)]
+  const usd = await service.refresh()
+  assert.equal(usd.currency, 'USD')
+  assert.equal(usd.todayUsage, 6)
+  assert.deepEqual(usd.usageByCurrency, { USD: 6 })
+  assert.deepEqual((await service.refresh('token')).usageByCurrency, { CNY: 3.75 })
+  value = [wallet('CNY', 1)]
+  bonusWallets = []
+  assert.deepEqual((await service.refresh()).usageByCurrency, { CNY: 2 })
+})
+
+test('账户服务临时失效与 API 限流沿用最近值，不把无效数值写到账本', async context => {
+  let account = { status: 'ready', value: [{ currency: 'CNY', balance: '73' }] }
+  let response
+  const service = fixture(context, {
+    getAccountBalance: async () => account, balance: () => response,
+    resolveCredential: () => response ? { value: 'fixture' } : null,
+  })
+  const read = () => service.getBalance('ledger', { fresh: true })
+  await read()
+  account = { status: 'failed' }
+  assert.partialDeepStrictEqual(await read(), { stale: true, totalBalance: 73 })
+  account = null
+  response = json({ balance_infos: [{ currency: 'USD', total_balance: '9' }, { currency: 'CNY', total_balance: '16' }] })
+  assert.deepEqual((await read()).balances, { CNY: 16, USD: 9 })
+  response = { ok: false, status: 429 }
+  assert.partialDeepStrictEqual(await read(), { stale: true, totalBalance: 16 })
+  for (const invalid of [null, '', 'NaN', 'Infinity']) {
+    response = json({ balance_infos: [{ total_balance: invalid }] })
+    assert.equal((await read()).code, 'SHAPE')
+  }
+  assert.equal(JSON.parse(readFileSync(service.ledger)).lastBalance, 16)
+})
+
+test('强刷与普通读共享结果，凭据拒绝和移除会清除缓存，后续错误不能复活旧余额', async context => {
+  let available = true
+  let response = balanceOf(81)
+  const service = fixture(context, {
+    resolveCredential: () => available ? { value: 'fixture' } : null, balance: () => response,
+  })
+  const read = (fresh = false) => service.getBalance('ledger', { fresh })
+  await read()
+  const delayed = Promise.withResolvers()
+  response = delayed.promise
+  const fresh = read(true)
+  const normal = read()
+  delayed.resolve({ ok: false, status: 401 })
+  assert.equal((await fresh).transient, false)
+  assert.equal((await normal).ok, false)
+  response = { ok: true, json: async () => { throw new Error('响应中断') } }
+  const transient = await read()
+  assert.equal(transient.transient, true)
+  assert.equal(transient.ok, false)
+  response = balanceOf(12)
+  assert.equal((await read()).todayUsage, 0)
+  available = false
+  assert.equal((await read(true)).code, 'NO_KEY')
+  assert.equal((await read()).code, 'NO_KEY')
+  available = true
+  response = balanceOf(1)
+  assert.equal((await read()).todayUsage, 0)
+})
+
+test('独立窗和 Web 在换号后收到同一失效次数，重连与轮询仍可读到，且不广播金额', async context => {
+  context.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 5, 1) })
+  const { dshHome } = tempHome(context, true)
+  const oldHome = process.env.DSH_HOME
+  let amount = 81
+  let host
+  const network = context.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 404 }))
+  try {
+    process.env.DSH_HOME = dshHome
+    host = startHost(context, {
+      deepseekAccount: { getBalance: () => ({ status: 'ready', value: [{ currency: 'CNY', balance: String(amount) }], bonusWallets: [] }) },
+    })
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+  const desktop = await host.subscribe('?client=pet')
+  const web = await host.subscribe()
+  const read = async () => (await invoke(host.routes.get(BALANCE_ENDPOINT))).body
+  const state = async () => (await invoke(host.routes.get(STATE_ENDPOINT))).body
+  const record = host.listeners.get('credentials/record-updated')
+  const reference = host.listeners.get('credentials/reference-updated')
+  assert.equal((await read()).totalBalance, 81)
+  amount = 12
+  record('other/default')
+  reference('other')
+  assert.equal((await state()).balanceRevision, 0)
+  assert.equal((await read()).totalBalance, 81)
+  record('deepseek-account-platform/default')
+  for (const stream of [desktop, web, await host.subscribe('?client=pet')]) {
+    const frame = stream.frames.at(-1)
+    assert.equal(frame.balanceRevision, 1)
+    assert.equal(frame.balances, undefined)
+    assert.equal(frame.totalBalance, undefined)
+  }
+  assert.equal((await state()).balanceRevision, 1)
+  assert.equal((await read()).totalBalance, 12)
+  amount = 9
+  reference('DEEPSEEK_PLATFORM_TOKEN')
+  assert.equal((await read()).todayUsage, 3)
+  amount = 4
+  reference('DEEPSEEK_API_KEY')
+  assert.equal((await read()).todayUsage, 3)
+  host.listeners.get('deepseek-account/session-expired')()
+  assert.equal(desktop.frames.at(-1).balanceRevision, 4)
+  host.close()
+  assert.equal(network.mock.callCount(), 0)
+  assert.equal(host.listeners.has('credentials/record-updated'), false)
+})
 
 test('账户余额优先，回退到 API 时拒绝缺失凭据和异常数据并过滤币种', async (context) => {
   let account = { totalBalance: 92, currency: 'CNY' }

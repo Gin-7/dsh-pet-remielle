@@ -907,35 +907,37 @@ function credentialsService() {
  * 账号授权记录（登录 / 登出）或登录会话失效时，余额气泡不必等下一轮 60s 轮询。
  * 令牌徽标由设置页自己订阅 `credentials/reference-updated`，不经这里转发。
  */
-function refreshBalanceWidget() {
+function refreshBalanceWidget(accountChanged) {
   try {
     if (typeof window !== 'undefined' && window.__petBalance && typeof window.__petBalance.refresh === 'function') {
-      window.__petBalance.refresh()
+      return window.__petBalance.refresh({ accountChanged: accountChanged === true })
     }
   } catch (e) { /* 控件未挂载时忽略 */ }
 }
 
-/** 订阅账号相关的转发事件；宿主没有 remote 服务时返回 undefined（此时只轮询）。 */
+/** 账号流的普通进度帧不代表换号。兼容未提供 accountUi 的宿主及独立凭据更新。 */
 function subscribeAccountRefresh(ctx) {
-  // 先走 ctx.get：未声明 inject 的服务直接点属性在 cordis 里会抛错。
-  var remote = null
-  try {
-    if (ctx && typeof ctx.get === 'function') remote = ctx.get('remote')
-    if ((!remote || typeof remote.$on !== 'function') && ctx && ctx.remote) remote = ctx.remote
-  } catch (e) { remote = null }
-  if (!remote || typeof remote.$on !== 'function') return undefined
   var disposers = []
-  // $on 在非交互 remote（interactions !== 'answer'）上会抛；单个事件失败只降级
-  // 为少一条订阅，不能让整个客户端插件挂载失败。
-  var track = function (name) {
+  var remote = clientService(ctx, 'remote')
+  function track(source, method, name, callback) {
     try {
-      var off = remote.$on(name, refreshBalanceWidget)
+      var off = source?.[method]?.(name, callback)
       if (typeof off === 'function') disposers.push(off)
     } catch (e) { /* 该事件通道不可用 */ }
   }
-  track('credentials/record-updated')
-  track('deepseek-account/session-expired')
-  track('deepseek-account/model-sign-in-required')
+  function changed() { return refreshBalanceWidget(true) }
+  track(ctx, 'on', 'account-ui/change', function (state, reset) {
+    if (reset) return changed()
+  })
+  track(ctx, 'on', 'account-ui/refresh', async function () { await refreshBalanceWidget(false) })
+  track(remote, '$on', 'credentials/record-updated', function (key) {
+    if (!key || key === 'deepseek-account-platform/default') return changed()
+  })
+  track(remote, '$on', 'credentials/reference-updated', function (ref) {
+    if (ref === PLATFORM_TOKEN_REF || ref === 'DEEPSEEK_API_KEY') return changed()
+  })
+  track(remote, '$on', 'deepseek-account/session-expired', changed)
+  track(remote, '$on', 'deepseek-account/model-sign-in-required', changed)
   if (!disposers.length) return undefined
   return function () {
     while (disposers.length) {
@@ -3282,17 +3284,7 @@ function mountPet(ctx) {
       if (menuOpen && !snapshot.desktopActive) openMenuAt()
     }
     ackCurrentSessionCompletion(snapshot)
-    // 余额控制器：初始化/同步用量模式；用量子开关关闭时停掉 60s 轮询
-    if (window.__petBalance) {
-      var usageEnabled = snapshot.showBubble !== false && snapshot.showBubbleUsage === true
-      window.__petBalance.setEnabled(usageEnabled)
-      if (!window.__petBalanceInited) {
-        window.__petBalanceInited = true
-        window.__petBalance.init(snapshot.usageMode || 'ledger')
-      } else if (snapshot.usageMode) {
-        window.__petBalance.setUsageMode(snapshot.usageMode)
-      }
-    }
+    syncBalanceWidget(snapshot)
     // The desktop pet window is showing; keep the page pet hidden to avoid
     // two pets on screen. Restores automatically when the window goes away.
     if (snapshot.desktopActive === true) {
@@ -3700,6 +3692,15 @@ function mountPet(ctx) {
   // 余额控制器：把显示帧渲染进自带气泡（脚本异步加载，重试直到就绪）
   var unsubBalance = null
   var balanceWaitTimer = null
+  function syncBalanceWidget(snapshot) {
+    var widget = window.__petBalance
+    if (!widget || !snapshot) return
+    widget.setEnabled(snapshot.showBubble !== false && snapshot.showBubbleUsage === true, snapshot.balanceRevision)
+    if (!window.__petBalanceInited) {
+      window.__petBalanceInited = true
+      widget.init(snapshot.usageMode || 'ledger')
+    } else if (snapshot.usageMode) widget.setUsageMode(snapshot.usageMode)
+  }
   function whenPetBalance(cb) {
     if (window.__petBalance) { cb(); return }
     var tries = 0
@@ -3716,6 +3717,7 @@ function mountPet(ctx) {
     }, 100)
   }
   whenPetBalance(function () {
+    syncBalanceWidget(lastSnapshot)
     // 保留退订函数：插件卸载时注销，否则旧闭包经 widget 的 listeners 被永久强引用
     unsubBalance = window.__petBalance.subscribe(function (frame) {
       // 只存数据，不直接渲染气泡；气泡渲染统一由 updateBubble 根据 currentBubblePage 决定
@@ -4130,6 +4132,7 @@ function mountPet(ctx) {
   })
 
   sync()
+  var releaseAccountRefresh = subscribeAccountRefresh(ctx)
 
   // ctx.effect 和 onPluginGone 都可能触发清理，确保只执行一次。
   var tornDown = false
@@ -4181,7 +4184,8 @@ function mountPet(ctx) {
     // 否则插件禁用再启用（或 HMR）会累积连接、监听器与 detached DOM
     if (stream) { try { stream.close() } catch (e) { /* already closed */ } stream = null }
     if (unsubBalance) { try { unsubBalance() } catch (e) { /* ignore */ } unsubBalance = null }
-    releaseAccountRefresh()
+    if (generation === window.__rm2PetGeneration) window.__petBalance?.setEnabled?.(false)
+    releaseAccountRefresh?.()
     // 悬停浮层：清掉兜底计时器并移除节点，避免禁用后浮层还挂到 20s。
     try { hidePetTip() } catch (e) { /* ignore */ }
     if (petTip && petTip.parentNode) petTip.remove()
@@ -4273,17 +4277,6 @@ function registerSettingsSlots(ctx) {
 
 /** ---------- plugin entry ---------- */
 
-var accountRefreshOff = null
-
-/** 解绑账号刷新订阅（幂等）。teardownPetClient 与 ctx.effect 都会调它。 */
-function releaseAccountRefresh() {
-  var fn = accountRefreshOff
-  accountRefreshOff = null
-  if (typeof fn === 'function') {
-    try { fn() } catch (e) { /* 解绑失败不阻塞重载 */ }
-  }
-}
-
 function apply(ctx, config) {
   if (typeof document === 'undefined' || !document.body) return
   try { activePetTeardown?.() } catch (e) { /* 旧实例收尾失败不阻断新实例 */ }
@@ -4292,12 +4285,6 @@ function apply(ctx, config) {
 
   registerSettingsSlots(ctx)
   mountPet(ctx)
-  var off = subscribeAccountRefresh(ctx)
-  accountRefreshOff = typeof off === 'function' ? off : null
-  // 正常路径注册到 effect；teardownPetClient 再兜一次（releaseAccountRefresh 幂等）。
-  if (typeof ctx.effect === 'function' && accountRefreshOff) {
-    ctx.effect(function () { return releaseAccountRefresh }, 'dsh-pet-remielle: account refresh')
-  }
 }
 
 module.exports = {

@@ -1382,7 +1382,7 @@
     syncHostTheme(snapshot.hostTheme)
     if (window.__petBalance) {
       // 用量子开关关闭时停掉 60s 轮询（与网页端一致）
-      window.__petBalance.setEnabled(snapshot.showBubble !== false && snapshot.showBubbleUsage === true)
+      window.__petBalance.setEnabled(snapshot.showBubble !== false && snapshot.showBubbleUsage === true, snapshot.balanceRevision)
       if (!window.__petBalanceInited) {
         window.__petBalanceInited = true
         window.__petBalance.init(snapshot.usageMode || 'ledger')

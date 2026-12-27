@@ -837,7 +837,7 @@ export function dropSubagentCompletions(completionQueue, isSubagentSession) {
  * `petId` (the active pet) rides along so the client can resolve sticker
  * URLs; it resolves through the registry, not the raw config.
  */
-export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, isReadingReady }) {
+export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, getBalanceRevision, isReadingReady }) {
   const petIdOf = typeof getPetId === 'function' ? getPetId : () => DEFAULT_PET_ID
   const bootIdOf = typeof getBootId === 'function' ? getBootId : () => undefined
   const webClientsOf = typeof getWebClients === 'function' ? getWebClients : () => 0
@@ -980,6 +980,8 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       showBubbleUsage: config.showBubbleUsage === true,
       bubbleIdleSec: config.bubbleIdleSec ?? defaults.bubbleIdleSec,
       usageMode: config.usageMode ?? 'ledger',
+      // 独立桌面窗没有账号服务。快照只同步失效次数，断线重连也能撤下旧金额。
+      balanceRevision: getBalanceRevision?.(),
       // platformToken 不进 /state 快照：快照经 SSE 广播给所有订阅者（任意网页标签
       // 页、桌面窗），明文带令牌等于把平台凭证散给每个连上快照的页面。
       // /config 也只返回 clientConfig，不会收到令牌明文。令牌的权威存放地是
@@ -1323,17 +1325,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getAccountBalance: async () => {
       const account = accountService()
       if (!account || typeof account.getBalance !== 'function') return null
-      const details = await account.getBalance(accountMetadata())
-      if (!details || details.status !== 'ready') return null
-      const wallets = Array.isArray(details.value) ? details.value : []
-      const bonus = Array.isArray(details.bonusWallets) ? details.bonusWallets : []
-      let total = 0
-      for (const wallet of [...wallets, ...bonus]) {
-        const amount = Number(wallet && wallet.balance)
-        if (Number.isFinite(amount)) total += amount
-      }
-      const currency = (wallets[0] || bonus[0] || {}).currency || 'CNY'
-      return { totalBalance: total, currency }
+      return account.getBalance(accountMetadata())
     },
     getAccountPlatformToken: async () => {
       const account = accountService()
@@ -1344,6 +1336,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     log: (code, error) => logger.error?.(`dsh-pet-remielle: ${code} ${error}`),
   })
   let usageModeNow = normalizeUsageMode(settings.get().usageMode)
+  let balanceRevision = 0
 
   // 一次性迁移：旧配置里的平台令牌写进 DSH 凭据中心后清空配置，避免明文继续留在
   // profile 的 cordis.patch.yml。凭据服务可能晚于插件挂载（0.4.7 的 inject 只有
@@ -1565,6 +1558,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getBootId: () => bootId,
     getDesktopStatus: () => desktopStatus,
     getWebClients: () => (hubRef ? hubRef.webSize : 0),
+    getBalanceRevision: () => balanceRevision,
     getActivePet: () => registry.pets.find((pet) => pet.id === registry.activePetId),
     getStates: visibleStates,
     getCompletions: () => [...completionQueue.values()],
@@ -1595,6 +1589,28 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   const pendingActions = createPendingActionStore()
 
   let desktopStatus = 'off'
+
+  // 先清除 Host 缓存，再通知各窗口读取。平台用量令牌轮换和登录提示不代表换号。
+  const invalidateBalance = (accountChanged) => {
+    balanceService.invalidate({ accountChanged })
+    balanceRevision++
+    hub.broadcast()
+  }
+  const accountListeners = [
+    eventCtx.on('credentials/record-updated', (key) => {
+      if (key === 'deepseek-account-platform/default') invalidateBalance(true)
+    }),
+    eventCtx.on('credentials/reference-updated', (ref) => {
+      if (ref === 'DEEPSEEK_API_KEY') invalidateBalance(true)
+      if (ref === 'DEEPSEEK_PLATFORM_TOKEN') invalidateBalance(false)
+    }),
+    eventCtx.on('deepseek-account/session-expired', () => invalidateBalance(true)),
+    eventCtx.on('deepseek-account/model-sign-in-required', () => invalidateBalance(false)),
+  ]
+  ctx.effect(() => () => {
+    for (const off of accountListeners) off?.()
+    balanceService.invalidate()
+  })
 
   // Observe every DSH session. Loader entries may live inside a scoped
   // composition, so use the unscoped root bus and dispose explicitly.
@@ -2318,7 +2334,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         () => registerRoute({ kind: 'exact', path: BALANCE_ENDPOINT, handler: async (req, res) => {
           if (!localOnly(req, res)) return
           try {
-            const payload = await balanceService.getBalance(settings.get().usageMode)
+            // 账号页手动刷新跳过 25 秒缓存，多个网页仍共用同一笔在途查询。
+            const payload = await balanceService.getBalance(settings.get().usageMode, { fresh: req.method === 'POST' })
             jsonResponse(res, 200, payload)
           } catch (err) {
             jsonResponse(res, 200, { ok: false, code: 'ERROR', error: String((err && err.message) || err).slice(0, 200) })
