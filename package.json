@@ -24,7 +24,7 @@
   ],
   "engines": {
     "node": ">=24.22.3",
-    "dsh": ">0.2.0 <0.4.0-0"
+    "dsh": ">=0.3.0-0 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0"
   },
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
@@ -32,7 +32,7 @@
     "prepublishOnly": "node scripts/build-client.mjs",
     "version": "node scripts/build-client.mjs && git add lib/client.js",
     "pretest": "node scripts/build-client.mjs",
-    "test": "node --test --experimental-test-isolation=none --test-timeout=10000 test/dsh-030.test.js test/pet-reducer.test.js test/client-completion.test.js test/host-transport.test.js test/platform/desktop-channel.integration.test.js",
+    "test": "node --test --experimental-test-isolation=none --test-timeout=10000 test/dsh-030.test.js test/dsh-040.test.js test/pet-reducer.test.js test/client-completion.test.js test/host-transport.test.js test/platform/desktop-channel.integration.test.js",
     "pretest:all": "node scripts/build-client.mjs",
     "test:all": "node --test --experimental-test-isolation=none --test-timeout=10000 \"test/**/*.test.js\"",
     "pretest:unit": "node scripts/build-client.mjs",
@@ -45,7 +45,7 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1 || 4.2.0-alpha.2"
+    "@deepseek-ai/cordis": "^4.2.0-alpha.4 || ^4.2.2-alpha.3"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": { "optional": true }

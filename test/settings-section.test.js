@@ -30,7 +30,7 @@ function createElement(type) {
   }
 }
 
-function load({ bundle = manifest.name, credentials, ...responses } = {}) {
+function load({ bundle = manifest.name, services = {}, ...responses } = {}) {
   const data = { pets: { pets: [] }, config: {}, ...responses }
   const writes = []
   const effects = []
@@ -64,7 +64,7 @@ function load({ bundle = manifest.name, credentials, ...responses } = {}) {
     },
   }
   client.runInNewContext(sandbox)
-  sandbox.pluginCtx = { get: (name) => name === 'remote.credentials' ? credentials : undefined }
+  sandbox.pluginCtx = { get: (name) => services[name] }
   function component(type, props) {
     const slots = []
     return () => {
@@ -134,6 +134,16 @@ test('宠物卡片可以双击改名，缺图宠物有提示且不能切为当�
   assert.deepEqual(writes, [['PATCH', root + 'pets/remielle', { name: '新名字' }]])
 })
 
+test('凭据中心优先使用冒号服务，保留点号服务和父服务属性回退', () => {
+  const services = { 'remote:credentials': {}, 'remote.credentials': {}, remote: { credentials: {} } }
+  const { sandbox } = load({ services })
+  assert.equal(sandbox.credentialsService(), services['remote:credentials'])
+  Object.defineProperty(services, 'remote:credentials', { get() { throw new Error('未知服务') } })
+  assert.equal(sandbox.credentialsService(), services['remote.credentials'])
+  delete services['remote.credentials']
+  assert.equal(sandbox.credentialsService(), services.remote.credentials)
+})
+
 test('平台令牌仅显式写入凭据中心，拒绝时保留输入，缺少服务时隐藏输入', async () => {
   const config = { usageMode: 'token', showBubbleUsage: true }
   const password = (tree) => tree.find(({ props }) => props.type === 'password')
@@ -148,7 +158,7 @@ test('平台令牌仅显式写入凭据中心，拒绝时保留输入，缺少�
       return { ok: false, error: { message: '凭据中心只读' } }
     },
   }
-  const { open, render, writes } = load({ config, credentials })
+  const { open, render, writes } = load({ config, services: { 'remote:credentials': credentials } })
   const tree = await open('行为')
   assert.equal(button(tree, '清除').disabled, false)
   assert.equal(button(tree, '保存').disabled, true)

@@ -1,16 +1,8 @@
 /**
  * Host half of the self-update flow: version check + one-click update.
  *
- * Ported from the pre-rewrite version's host logic:
- *   GET  /plugins/dsh-pet-remielle/check   -> query GitHub for the newest
- *                                             release/tag (direct, then local
- *                                             HTTP proxies / Steam++-style pins)
- *   POST /plugins/dsh-pet-remielle/update  -> run the update (git pull for a
- *                                             linked checkout, pnpm update --latest
- *                                             for a registry install) and return
- *                                             output; stops the desktop pet window
- *                                             first so its electron.exe does not
- *                                             lock the package directory
+ *   GET  /plugins/dsh-pet-remielle/check   -> 注册表安装由 DSH 筛选兼容版本，链接安装检查 GitHub
+ *   POST /plugins/dsh-pet-remielle/update  -> 停止桌面窗后交给 DSH 更新，链接安装使用 git pull
  *   GET  /plugins/dsh-pet-remielle/info    -> install mode, versions, command
  *   GET  /plugins/dsh-pet-remielle/update-progress
  *                                          -> running state, elapsed time and the
@@ -66,8 +58,6 @@ export function needsCleanReinstallFor(version) {
   return semverLt(version, PACKAGE_RENAME_MIN)
 }
 
-/** 无法自动增量更新：要么版本 < 0.3.0（包名已变更），要么非 link 安装（未发布到
- *  npm/pnpm，pnpm update 不可用）。此时应引导用户彻底卸载重装。 */
 const isWin = process.platform === 'win32'
 
 /** Local HTTP proxy candidates (in priority order) for reaching GitHub from CN networks. */
@@ -243,15 +233,12 @@ export function resolveInstall() {
 }
 
 // ---- 更新进度（环形缓冲 + 实时端点） ----
-// 固定 90s 硬超时的教训（0.4.3 慢网用户大量被误杀）：pnpm 解析元数据 + 下载
-// tarball 本来就可能超过 90s（国内直连 npmjs 时单个包解析就能花 13s+），但只要
-// 子进程还在持续输出就说明它没挂。改为「空闲超时」：每收到一段输出就重置计时器，
-// 连续 60s 无任何输出才判定挂起；另设 10 分钟总上限兜底（防输出不断但永远不结束）。
+// 本地链接更新可能持续较久。持续有输出时只受总时长限制。
 export const IDLE_TIMEOUT_MS = 60000
 export const TOTAL_TIMEOUT_MS = 600000
 
 // 进度只保留末尾 ~50 行：进度卡片只需要最近的下载/安装动态，全量输出仍在
-// 最终响应里返回（done 态展示）。pnpm 进度条用 \r 刷新，这里按行切开后自然会
+// 最终响应里返回（done 态展示）。进度条用 \r 刷新，这里按行切开后自然会
 // 只留最后一帧附近的内容。
 const PROGRESS_TAIL_LINES = 50
 
@@ -297,7 +284,7 @@ export function progressHandler(req, res) {
   json(res, 200, { ok: true, ...getUpdateProgress() })
 }
 
-/** Windows 上 shell:true 包了层 cmd.exe，taskkill /T 连树一起杀，避免 pnpm.exe 孤儿。 */
+/** Windows 上 shell:true 包了层 cmd.exe，taskkill /T 连树一起杀，避免 git.exe 孤儿。 */
 function killChildTree(child, spawnImpl = spawn) {
   try {
     if (isWin && child.pid) {
@@ -330,8 +317,7 @@ export function run(cmd, args, cwd, opts) {
       if (activeChild === child) activeChild = null
       resolvePromise({ ok, output })
     }
-    // 超时终止：先杀进程树再落结论——挂死的 pnpm 若继续活着改写 node_modules，
-    // 用户重试更新就是在半成品上叠半成品
+    // 超时先终止进程树，避免用户重试时前一次拉取仍在改写文件。
     const finishTimedOut = (output) => {
       killChildTreeImpl(child)
       finish(false, output)
@@ -339,7 +325,7 @@ export function run(cmd, args, cwd, opts) {
     let child
     try {
       if (isWin) {
-        // .cmd shims (pnpm, git may resolve through PATHEXT) need cmd.exe.
+        // .cmd shims (git may resolve through PATHEXT) need cmd.exe.
         const quoted = [cmd, ...args].map((a) => (/\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ')
         child = spawnImpl(quoted, { cwd, windowsHide: true, shell: true })
       } else {
@@ -351,8 +337,7 @@ export function run(cmd, args, cwd, opts) {
     }
     activeChild = child
     let out = ''
-    // 空闲超时：任何一段输出（stdout/stderr）都重置计时器。慢网下载期间 pnpm
-    // 持续产出进度行，不会被误杀；真正挂死的进程 60s 内无输出、被终止。
+    // 空闲超时：任何一段输出（stdout/stderr）都重置计时器。
     const armIdleTimer = () => {
       if (idleTimer) clearTimeoutImpl(idleTimer)
       idleTimer = setTimeoutImpl(
@@ -375,7 +360,7 @@ export function run(cmd, args, cwd, opts) {
   })
 }
 
-/** 进行中的更新子进程（pnpm/git）。宿主退出时 killActiveUpdate() 终止它——
+/** 进行中的更新子进程（git）。宿主退出时 killActiveUpdate() 终止它——
  *  否则孤儿进程继续改写 node_modules，半成品包会让下一次启动崩溃。 */
 let activeChild = null
 export function killActiveUpdate() {
@@ -385,9 +370,7 @@ export function killActiveUpdate() {
 }
 
 // ---- 失败后旧安装完整性自检 ----
-// pnpm 被超时/宿主退出中途杀掉时，node_modules 可能已被动到一半（pnpm 无回滚）：
-// 旧版当下还能跑（代码在内存里），但下次重启可能加载失败。更新失败时立即检测
-// 自己的包目录并如实上报，让用户马上知道旧版还能不能继续用，而不是等重启才炸。
+// 链接安装的更新可能中途失败。检查磁盘文件，提示当前安装能否在重启后加载。
 export function verifyInstallIntegrity(pkgDir) {
   const dir = pkgDir || dirname(dirname(fileURLToPath(import.meta.url)))
   const problems = []
@@ -437,17 +420,14 @@ export function infoHandler(req, res) {
     return
   }
   try {
-    const info = resolveInstall()
+    const info = hooks.resolveInstall()
     const needsReinstall = needsCleanReinstallFor(info.version)
+    const linked = info.mode === 'link'
+    const source = linked ? 'git' : updateManager() ? 'plugin-manager' : 'unavailable'
     const cmd = needsReinstall
       ? '（版本低于 0.3.0：包名已变更，需彻底卸载后重新安装）'
-      : hooks.manager && info.mode !== 'link'
-        ? '在 DSH 插件页面检查版本并更新'
-      : info.mode === 'link' && info.repoDir
-        ? `cd /d "${info.repoDir}" && git pull`
-        : info.profileDir
-          ? `cd /d "${info.profileDir}" && pnpm update --latest ${PKG}`
-          : ''
+      : linked && info.repoDir ? `cd /d "${info.repoDir}" && git pull`
+      : source === 'plugin-manager' ? '在 DSH 插件页面检查版本并更新' : ''
     json(res, 200, {
       pkg: PKG,
       repo: REPO,
@@ -458,7 +438,7 @@ export function infoHandler(req, res) {
       repoDir: info.repoDir || null,
       needsCleanReinstall: needsReinstall,
       updateCommand: cmd,
-      updateSource: hooks.manager && info.mode !== 'link' ? 'plugin-manager' : 'legacy',
+      updateSource: source,
     })
   } catch (err) {
     json(res, 500, { ok: false, error: String(err && err.message ? err.message : err) })
@@ -476,8 +456,10 @@ export async function checkHandler(req, res) {
   }
   try {
     const info = hooks.resolveInstall()
-    if (hooks.manager && info.mode !== 'link') {
-      const list = await hooks.manager.listVersions(PKG, {})
+    if (info.mode !== 'link') {
+      const manager = updateManager()
+      if (!manager) return json(res, 503, { ok: false, error: MANAGER_UNAVAILABLE, updateSource: 'unavailable' })
+      const list = await manager.listVersions(PKG, {})
       if (list.status !== 'listed') {
         json(res, 200, { ok: false, error: list.reason, updateSource: 'plugin-manager' })
         return
@@ -508,7 +490,7 @@ export async function checkHandler(req, res) {
       json(res, 200, { ok: false, error: 'network unreachable', direct, proxiesUp })
       return
     }
-    json(res, 200, { ok: true, ...remote, needsCleanReinstall: needsCleanReinstallFor(resolveInstall().version) })
+    json(res, 200, { ok: true, ...remote, needsCleanReinstall: needsCleanReinstallFor(info.version) })
   } catch (err) {
     json(res, 500, { ok: false, error: 'check failed: ' + String(err && err.message ? err.message : err) })
   }
@@ -528,11 +510,13 @@ const hooks = {
   run,
   resolveInstall,
 }
+const MANAGER_UNAVAILABLE = 'DSH 插件管理器不可用，暂时无法检查兼容版本或更新'
+function updateManager() {
+  const manager = typeof hooks.manager === 'function' ? hooks.manager() : hooks.manager
+  return typeof manager?.listVersions === 'function' && typeof manager?.updateBundle === 'function' ? manager : null
+}
 export function setSelfUpdateHooks(next = {}) {
-  if ('manager' in next) {
-    const manager = next.manager
-    hooks.manager = typeof manager?.listVersions === 'function' && typeof manager?.updateBundle === 'function' ? manager : null
-  }
+  if ('manager' in next) hooks.manager = next.manager
   if ('stopDesktopWindow' in next) {
     hooks.stopDesktopWindow = typeof next.stopDesktopWindow === 'function' ? next.stopDesktopWindow : null
   }
@@ -559,7 +543,7 @@ export async function updateHandler(req, res) {
   }
   // 方法必须钉死：Fetch 规范下跨源 GET/HEAD（<img src=...>、<form method=GET>）不带
   // Origin 头，mode 是 no-cors 而非 cors，于是上面三项守卫全部通过。不钉方法的话，
-  // 恶意页面一个 <img> 就能触发 git pull / pnpm update（后者会跑依赖 lifecycle scripts）。
+  // 恶意页面一个 <img> 就能触发插件更新。
   if (req.method !== 'POST') {
     json(res, 405, { ok: false, output: 'method not allowed (POST only)' })
     return
@@ -575,21 +559,31 @@ export async function updateHandler(req, res) {
   // 都必须落成 500 响应——异步路由抛未处理拒绝会直接拖垮宿主进程
   try {
     const info = hooks.resolveInstall()
-    if (hooks.manager && info.mode !== 'link') {
+    if (info.version && needsCleanReinstallFor(info.version)) {
+      json(res, 500, {
+        ok: false,
+        needsCleanReinstall: true,
+        output: '版本低于 0.3.0，包名/行 id 已变更，无法自动增量更新。\n请先卸载当前安装、再重装最新版：\n  · 若旧版为 0.2.0 及之前：dsh plugin --profile web remove @dsh-external/dsh-client-ui-pet-remielle\n  · 若旧版为 0.2.0–0.3.0：dsh plugin --profile web remove dsh-pet-remielle\n  然后：dsh plugin --profile web add dsh-pet-remielle\n（详见 README 的升级说明。）',
+      })
+      return
+    }
+    if (info.mode !== 'link') {
+      const manager = updateManager()
+      if (!manager) return json(res, 503, { ok: false, output: MANAGER_UNAVAILABLE, updateSource: 'unavailable' })
       let raw = ''
       for await (const chunk of req) {
         raw += chunk
         if (raw.length > 8192) throw new Error('更新请求过大')
       }
       const requested = raw ? JSON.parse(raw).version : undefined
-      const list = await hooks.manager.listVersions(PKG, {})
+      const list = await manager.listVersions(PKG, {})
       if (list.status !== 'listed') throw new Error(list.reason)
       const version = list.versions.find((entry) => entry.bundle && !entry.incompatible && !entry.deprecated
         && (requested ? entry.version === requested : !entry.prerelease))
       if (!version) throw new Error('没有可更新的兼容版本，请在 DSH 插件页面检查')
       await quiesceDesktopWindow()
       outcome = 'update-failed'
-      const answer = await hooks.manager.updateBundle(PKG, version.version, { registry: list.registry })
+      const answer = await manager.updateBundle(PKG, version.version, { registry: list.registry })
       const result = answer.result
       const success = ['applied', 'restart-required']
       const ok = success.includes(result.application)
@@ -604,31 +598,10 @@ export async function updateHandler(req, res) {
       })
       return
     }
-    // 仅版本 < 0.3.0（包名已变更）需彻底卸载重装；>= 0.3.0 的 link 与 registry 安装
-    // 都支持一键增量更新（link→git pull，registry→pnpm update --latest）。
-    if (needsCleanReinstallFor(info.version)) {
-      json(res, 500, {
-        ok: false,
-        needsCleanReinstall: true,
-        output: '版本低于 0.3.0，包名/行 id 已变更，无法自动增量更新。\n请先卸载当前安装、再重装最新版：\n  · 若旧版为 0.2.0 及之前：dsh plugin --profile web remove @dsh-external/dsh-client-ui-pet-remielle\n  · 若旧版为 0.2.0–0.3.0：dsh plugin --profile web remove dsh-pet-remielle\n  然后：dsh plugin --profile web add dsh-pet-remielle\n（详见 README 的升级说明。）',
-      })
-      return
-    }
-    // 先停掉桌面宠物窗并等待其退出：electron.exe 运行中会锁住插件目录内的文件，
-    // 否则 pnpm/git 替换包内容时报 EPERM（link 模式的 git pull 同理）
+    if (!info.repoDir) throw new Error('unknown install shape')
     await quiesceDesktopWindow()
     outcome = 'update-failed'
-    let result
-    if (info.mode === 'link' && info.repoDir) {
-      result = await hooks.run('git', ['-C', info.repoDir, 'pull'], info.repoDir)
-    } else if (info.profileDir && existsSync(info.profileDir)) {
-      // --latest：跨出 package.json 里可能被钉死的精确版本号（如 "0.3.3"）。
-      // 普通 pnpm update 只在声明范围内升级，精确锁会永远原地重装旧版却报成功。
-      result = await hooks.run('pnpm', ['update', '--latest', PKG], info.profileDir)
-    } else {
-      json(res, 500, { ok: false, output: 'unknown install shape' })
-      return
-    }
+    let result = await hooks.run('git', ['-C', info.repoDir, 'pull'], info.repoDir)
     if (result.ok) outcome = 'restart-required'
     if (result.ok && typeof hooks.onUpdateSuccess === 'function') {
       try {
@@ -636,21 +609,12 @@ export async function updateHandler(req, res) {
         if (typeof note === 'string' && note) result = { ok: true, output: result.output + '\n' + note }
       } catch { /* 收尾失败不影响更新结果 */ }
     }
-    // 失败自检：pnpm 中途被杀可能留下半成品 node_modules——旧版当下不受影响
-    // （代码已加载进内存），但要立刻告诉用户磁盘上的旧安装是否还能撑到下次重启
     if (!result.ok) {
       try {
-        const pkgDir = info.mode === 'link' && info.repoDir
-          ? info.repoDir
-          : info.profileDir
-            ? `${info.profileDir}/node_modules/${PKG}`
-            : null
-        if (pkgDir) {
-          const integrity = verifyInstallIntegrity(pkgDir)
-          result.output += integrity.ok
-            ? '\n\n✅ 自检：当前安装完好，旧版本可继续正常使用，稍后可重试更新。'
-            : `\n\n⚠️ 自检：当前安装完整性异常（${integrity.problems.join('；')}）——旧版本重启后可能无法加载，建议到 GitHub Releases 按指引手动重装。`
-        }
+        const integrity = verifyInstallIntegrity(info.repoDir)
+        result.output += integrity.ok
+          ? '\n\n✅ 自检：当前安装完好，旧版本可继续正常使用，稍后可重试更新。'
+          : `\n\n⚠️ 自检：当前安装完整性异常（${integrity.problems.join('；')}）——旧版本重启后可能无法加载，建议到 GitHub Releases 按指引手动重装。`
       } catch { /* 自检失败不影响原有错误响应 */ }
     }
     json(res, result.ok ? 200 : 500, { ok: result.ok, output: result.output.slice(-6000) })

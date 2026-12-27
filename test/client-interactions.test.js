@@ -8,14 +8,13 @@ function reports(harness) {
 }
 
 test('前台才上报选中会话，隐藏时忽略焦点事件，卸载只清空本标签页', () => {
-  const harness = createHarness('first', true, [], true)
+  const harness = createHarness('first')
   const [initial] = reports(harness)
   assert.equal(initial.sessionId, 'first')
   assert.ok(initial.clientId)
   harness.send({ ...base, desktopActive: true })
   harness.send({ kind: 'session-action', sessionId: 'second', approve: false })
   assert.deepEqual(harness.opened, ['second'])
-  assert.deepEqual(harness.allowClicks, [])
   assert.deepEqual(reports(harness).map((body) => body.sessionId), ['first', 'second'])
 
   harness.setVisibility('hidden')
@@ -39,8 +38,8 @@ test('前台才上报选中会话，隐藏时忽略焦点事件，卸载只清�
   assert.equal(harness.fetches.findLast(({ url }) => url.endsWith('/session/current')).options.keepalive, true)
 })
 
-test('无 layout 的旧宿主重挂载只留一个实例，卸载后不再上报或确认旧会话', async () => {
-  const harness = createHarness('old', true, [], false, false)
+test('无 layout 时重挂载只留一个实例，卸载后不再上报或确认旧会话', async () => {
+  const harness = createHarness('old', true, {}, false)
   assert.equal(harness.roots(), 1)
   harness.window.__rm2PetGeneration++
   await harness.pollState(200, base)

@@ -14,8 +14,7 @@ const { DESKTOP_ORIGIN, OPEN_WEB_PATH, READY_PATH, SESSION_WINDOW_PATH, openDesk
 
 async function connect(context) {
   const config = { scale: 1 }
-  const scope = { get: () => config, update: patch => Object.assign(config, patch), watch: () => () => {} }
-  const host = startHost(context, { settings: { register: () => scope } })
+  const host = startHost(context, {}, config)
   const channel = openDesktopChannel((req, res) => {
     assert.ok(isDesktopRequest(req))
     return dispatchDesktopRoute(host.routes, req, res)
@@ -180,16 +179,7 @@ test('桌面超时重试有上限，手动恢复后能处理意外退出，停�
   context.mock.method(DesktopWindow.prototype, 'start', function () { windows.push(this) })
   context.mock.timers.enable({ apis: ['setTimeout'] })
   const config = { desktopMode: true }
-  const listeners = new Set()
-  const scope = {
-    get: () => config,
-    watch(listener) { listeners.add(listener); return () => listeners.delete(listener) },
-    update(patch) {
-      Object.assign(config, patch)
-      for (const listener of listeners) listener(config)
-    },
-  }
-  const host = startHost(context, { settings: { register: () => scope } })
+  const host = startHost(context, {}, config)
   const advance = async ms => {
     context.mock.timers.tick(ms)
     await new Promise(resolve => setImmediate(resolve))
@@ -245,9 +235,9 @@ test('桌面超时重试有上限，手动恢复后能处理意外退出，停�
   assert.equal((await advance(0)).desktopStatus, 'starting')
   answer = { result: { application: 'restart-required' } }
   assert.equal((await invoke(updateHandler, 'POST')).status, 200)
-  scope.update({ desktopMode: false })
+  host.settings.update('dsh-pet-remielle', { desktopMode: false })
   assert.equal((await action('confirm-download')).status, 409)
-  scope.update({ desktopMode: true })
+  host.settings.update('dsh-pet-remielle', { desktopMode: true })
   await action('start')
   assert.equal((await advance(60000)).desktopStatus, 'restart-required')
   assert.equal(windows.length, 8)

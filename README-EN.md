@@ -12,7 +12,7 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 - Built-in version check + one-click incremental update
 - Shared settings in Settings and the plugin detail page (appearance / pets / behavior / desktop float / about)
 
-> Compatible with the DeepSeek Harness web profile and its forks on DSH `>0.2.0 <0.4.0-0`, including `0.3.0-rc.1`. Requires Node.js `>=24.22.3`. Desktop mode is off by default and can be enabled anytime.
+> Compatible with the DeepSeek Harness web profile and its forks on DSH 0.3.x (including prereleases) and 0.4.0-alpha.1 through 0.4.0. Requires Node.js `>=24.22.3`. Desktop mode is off by default and can be enabled anytime.
 
 ---
 
@@ -28,9 +28,10 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Live push | SSE stream (auto-reconnect + polling fallback) |
 | Status bubble | Adaptive two-layer deck on both the in-page pet and the desktop window: top status card + `+N` summary backboard; message + detail (project · completed x/y · phase) |
 | Session actions | Click a card, `?`, or `!` to open its session. When no web client is connected, the desktop card opens DSH in your system browser |
-| Tool approvals | `✓` allows the current request once through the DSH approval API or the native panel on older hosts. Check the session if the request changes or the answer fails |
+| Tool approvals | `✓` allows the current request once through the DSH approval API. If the request changes or cannot be verified, the pet only opens the session for review |
 | Computer Use | The pet alerts you to the first-use notice (DSH 0.3.0-rc.3 and later), app access requests and system input requests. Click the pet to open the session, then acknowledge the notice or review permissions in DSH |
-| Unread reminders | Hosts with `sessionStatus` synchronize web and desktop reminders. A green dot marks completed or stopped background turns. Stopped turns show a neutral unread message. A pink ring marks errors. Older hosts keep local completion reminders |
+| Unread reminders | DSH `sessionStatus` synchronizes web and desktop reminders. A green dot marks completed or stopped background turns. Stopped turns show a neutral unread message. A pink ring marks errors |
+| Workspaces and sessions | Bubbles show the workspace title or the working directory name for unassigned sessions. Starting with DSH 0.4.0-alpha.2, the pet clears reminders when DSH confirms permanent deletion |
 | Read and unread marks | DSH acknowledges a session after its contents load in the focused tab. Manual unread marks persist until you reopen the session or mark it read |
 | Balance | With both status and usage on, the left dot or a wheel on the bubble switches to the balance page (60s auto-refresh, rolling-number animation, stale fallback on network blips); stays on the current page, no auto-return |
 | Today usage | Two modes: ledger (default, token-free, balance-delta) / real-time token (platform usage API + peak/off-peak pricing, exact) |
@@ -101,10 +102,10 @@ Plugin row id: `dsh-pet-remielle`. Uninstalling removes everything cleanly.
 
 Built-in update check in Plugins → Remielle Desktop Pet → About + bottom-right update bubble: registry installs use the official DSH plugin manager to find compatible versions and update them, including its failure restoration. The DSH Plugins page is also available from the update card.
 
-| Install type | Version | Update method |
+| Install type | Pet version | Update method |
 |---|---|---|
 | Local link | ≥ 0.3.0 | One-click `git pull` (incremental) |
-| npm registry | ≥ 0.3.0 | Official `pluginManager.listVersions` / `updateBundle`; older hosts retain `pnpm update --latest` |
+| npm registry | ≥ 0.3.0 | The DSH plugin manager selects and installs compatible versions. Updates wait until the manager is available |
 | Any type | < 0.3.0 | **No auto-update**: package/row-id changed since 0.3.0 — must fully uninstall then reinstall |
 
 > **Why?** Before 0.3.0 there were package/row-id renames (before 0.2.0 it was `@dsh-external/dsh-client-ui-pet-remielle`, from 0.2.0–0.3.0 it was `dsh-pet-remielle`). `git pull`/`pnpm update` can't cross that boundary, so versions below 0.3.0 must be uninstalled first (otherwise you get `loaded without registering … via __ModuleLoader__.load` errors):
@@ -204,7 +205,7 @@ Under **Pet Management → Appearance**, choose automatic or fixed sizing indepe
 - Fixed width ranges from 200 to 600 px and fixed height from 50 to 150 px, measured before scaling. Bubbles narrow to fit the available space and grow taller when needed. Long titles and details each stay on one line.
 - Resetting bubble dimensions preserves the pet size and bubble zoom.
 
-Pet registry as its own tab, alongside **Appearance / Pets / Behavior / Desktop Float / About** (five tabs). Current DSH provides both **Settings → Pet Management** and **Plugins → Remielle Desktop Pet**, using the same component and configuration endpoints. After saving in either entry, reopening the other reads the same configuration. Older DSH versions without the plugin-manager configuration slot continue to use **Settings → Pet Management**.
+The pet registry has its own tab alongside **Appearance / Behavior / Desktop Float / About**. Both **Settings → Pet Management** and **Plugins → Remielle Desktop Pet** use the same configuration. After saving in either entry, reopen the other to see the changes.
 
 - Enable/disable pets, set as current, rename, add new pets; pets with a missing directory or incomplete stickers show the reason on the card (the enable switch is disabled alongside).
 - Behavior settings include enable, lock, click to open pending requests, pause, hide, respond to sub-agents, show bubble and **usage mode**.
@@ -232,7 +233,7 @@ src/
 ├── index.js          # Host: config, event wiring, config/state/balance/pets/assets/desktop endpoints, self-update routes
 ├── balance.js        # Balance service: fetch (retry/cache/stale fallback), today usage (ledger/token), peak pricing
 ├── holidays.js       # Holiday calendar: peak/off-peak decision (weekends & public holidays are off-peak all day), builtin table + remote refresh + disk cache
-├── self-update.js    # Version check + one-click update (GitHub direct + HTTP proxy fallback; git pull / pnpm update)
+├── self-update.js    # Version check and update through DSH, or git pull for local links
 ├── pet-reducer.js    # Pure state machine: session events → state/pulse/task (unit-tested)
 ├── protocol.js       # Typed protocol: PetState / PetMood / PetMessageKind
 ├── pets.js           # Pet registry: directory discovery/merge/validation (unit-tested)

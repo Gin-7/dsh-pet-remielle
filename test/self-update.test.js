@@ -32,18 +32,39 @@ test('only same-origin local callers can read update details or start an update 
   assert.equal((await invoke(infoHandler)).body.pkg, PKG)
 })
 
-test('one registry update holds the lock from window shutdown through the success hook', async (context) => {
+test('注册表安装只通过 DSH 选择兼容版本，管理器就绪前不执行更新也不停窗', async (context) => {
+  let manager = { listVersions: () => assert.fail('管理器不完整') }
+  installHooks(context, {
+    manager: () => manager,
+    stopDesktopWindow: () => assert.fail('不应停窗'),
+    run: () => assert.fail('不应调用外部更新命令'),
+  })
+  assert.equal((await invoke(infoHandler)).body.updateSource, 'unavailable')
+  assert.equal((await invoke(checkHandler)).status, 503)
+  const denied = await update()
+  assert.equal(denied.status, 503)
+  assert.match(denied.body.output, /插件管理器不可用/)
+  assert.equal(getUpdateProgress().running, false)
+  manager = {
+    listVersions: () => ({ status: 'listed', versions: [{ version: '1.0.0', bundle: true }] }),
+    updateBundle() {},
+  }
+  assert.equal((await invoke(infoHandler)).body.updateSource, 'plugin-manager')
+  assert.equal((await invoke(checkHandler)).body.latest, '1.0.0')
+})
+
+test('one link update holds the lock from window shutdown through the success hook', async (context) => {
   const stopped = Promise.withResolvers()
   const running = Promise.withResolvers()
   const finished = Promise.withResolvers()
   const calls = []
   installHooks(context, {
-    manager: {},
+    resolveInstall: () => ({ mode: 'link', repoDir: import.meta.dirname, version: '0.4.4' }),
     stopDesktopWindow() { calls.push('stop'); return stopped.promise },
     run(...args) { calls.push(args); running.resolve(); return finished.promise },
     onUpdateSuccess() { calls.push(['success', getUpdateProgress().running]); return '已关闭' },
   })
-  assert.equal((await invoke(infoHandler)).body.updateSource, 'legacy')
+  assert.equal((await invoke(infoHandler)).body.updateSource, 'git')
   const active = update()
   try {
     assert.equal((await update()).status, 409)
@@ -59,7 +80,7 @@ test('one registry update holds the lock from window shutdown through the succes
   const result = await active
   assert.equal(result.status, 200)
   assert.equal(result.body.output, 'done\n已关闭')
-  assert.deepEqual(calls, ['stop', ['pnpm', ['update', '--latest', PKG], registry.profileDir], ['success', true]])
+  assert.deepEqual(calls, ['stop', ['git', ['-C', import.meta.dirname, 'pull'], import.meta.dirname], ['success', true]])
   assert.equal(getUpdateProgress().running, false)
 })
 
@@ -94,9 +115,9 @@ test('unsupported installations and unexpected updater errors fail without leavi
   installHooks(context, { run: command })
   for (const [resolveInstall, reason] of [
     [() => ({ version: '0.2.0' }), /无法自动增量更新/],
-    [() => ({ version: '0.4.4' }), /unknown install/],
+    [() => ({ mode: 'link', version: '0.4.4' }), /unknown install/],
     [() => { throw new Error('install unavailable') }, /install unavailable/],
-    [() => registry, /command unavailable/],
+    [() => ({ mode: 'link', repoDir: import.meta.dirname, version: '0.4.4' }), /command unavailable/],
   ]) {
     setSelfUpdateHooks({ resolveInstall })
     const failure = await update()

@@ -29,8 +29,7 @@ test('a newly discovered pet becomes selectable only after it is enabled', () =>
 
 test('disabling the last installed pet hides it in state until it is enabled again', async (context) => {
   const config = { activePetId: 'missing', pets: ['missing', 'remielle'].map(id => ({ id, enabled: true })) }
-  const scope = { get: () => config, update: patch => Object.assign(config, patch), watch: () => () => {} }
-  const { routes } = startHost(context, { settings: { register: () => scope } })
+  const { routes } = startHost(context, {}, config)
   const registry = routes.get(PETS_ENDPOINT)
   const list = await invoke(registry, 'GET', undefined, { url: PETS_ENDPOINT })
   assert.equal(list.body.activePetId, 'remielle')

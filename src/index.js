@@ -76,7 +76,7 @@ export const DESKTOP_ENDPOINT = '/plugins/dsh-pet-remielle/desktop'
 export const DESKTOP_READY_TIMEOUT_MS = 6000
 const DESKTOP_RETRY_DELAYS = [1000, 3000]
 const DESKTOP_STABLE_MS = 30_000
-export const PLUGIN_KEY = 'dsh-pet-remielle'
+export const PLUGIN_KEY = name
 export const BALANCE_ENDPOINT = '/plugins/dsh-pet-remielle/balance'
 export const RUNTIME_ENDPOINT = '/plugins/dsh-pet-remielle/runtime'
 
@@ -232,22 +232,6 @@ export function createSettingsScope(ctx, config = {}, eventCtx = ctx) {
   // 必须走 ctx.get()：降级挂载与「settings 尚未就绪」的路径都会走到这里。
   const forms = hostService(ctx, 'settings')
   const get = () => readConfig(config)
-  if (typeof forms?.register === 'function') {
-    const scope = forms.register(PLUGIN_KEY, Config, { base: publicConfig(get()), applies: 'live' })
-    // DSH 的 resolve 流程是 `schema(base+section)`：0.4.3 起 schema 字段带
-    // .volatile()（schemastery 会把每个字段解析成 cosmokit volatile 包装对象，
-    // 值藏在 wrapper.get() 里），而 DSH 的 scope.get() 原样返回这层包装——
-    // 插件直接属性访问拿到的是对象不是值（实测 pets 变非数组、usageMode 变
-    // '[object Object]'，宠物列表因此清空）。这里在返回给插件内部之前统一
-    // 解包回真实值；watch/update 仍走 DSH 原实现。
-    return {
-      ...scope,
-      get: () => readConfig(scope.get()),
-      // watch 回调拿到的 next/prev 同样是 DSH resolve 出来的 wrapper 层（见上），
-      // 一并解包，否则 `next.desktopMode === false` 这类判断永远不成立。
-      watch: (listener) => scope.watch((next, prev) => listener(readConfig(next), readConfig(prev))),
-    }
-  }
   if (typeof forms?.describe !== 'function') return localSettingsScope(publicConfig(get()))
   const dispose = forms.configure?.({ auto: false }, eventCtx.fiber)
   if (dispose) {
@@ -260,7 +244,7 @@ export function createSettingsScope(ctx, config = {}, eventCtx = ctx) {
       return eventCtx.on('loader/volatile-update', () => listener(get()), { global: true })
     },
     update(patch) {
-      return forms.update(name, patch)
+      return forms.update(PLUGIN_KEY, patch)
     },
   }
 }
@@ -278,7 +262,7 @@ function jsonResponse(res, status, body) {
 /**
  * 同机 + 同源守卫，供全部宿主端点复用。
  *
- * DSH 0.2.1 起监听地址只能是具体字面量（wildcard 在加载期被拒），部署可以绑
+ * DSH 监听地址只能是具体字面量（wildcard 在加载期被拒），部署可以绑
  * LAN IP，此时 127.0.0.1 根本不监听——只认回环会让本机桌面窗也连不上。这里
  * 额外接受「连接自身的本地地址」，即仅限本机经该绑定地址建立的连接；跨机 LAN
  * 客户端仍被拒，带副作用的更新端点另用严格回环（见 self-update.js）。
@@ -377,6 +361,9 @@ export function createPendingActionStore() {
   let pending = null
   return {
     stash: (action) => { pending = action },
+    discard(sessionId) {
+      if (pending?.action?.sessionId === sessionId) pending = null
+    },
     /** Take-and-clear: returns the stashed action or null. */
     take: () => { const action = pending; pending = null; return action },
   }
@@ -526,6 +513,11 @@ export function createCurrentSessionStore({ ttlMs = 10 * 60 * 1000, now = () => 
       const previous = reports.get(key)
       reports.set(key, { sessionId, at: timestamp })
       return { changed: !previous || previous.sessionId !== sessionId }
+    },
+    discard(sessionId) {
+      for (const [key, report] of reports) {
+        if (report.sessionId === sessionId) reports.delete(key)
+      }
     },
     current() {
       const timestamp = now()
@@ -767,7 +759,7 @@ export function createAssetsHandler(petsRoot) {
  * cordis 里 `ctx.foo` 只在 `foo` 对当前上下文可见（已 inject 或已 provide）时才是
  * 服务；否则属性访问直接抛 `cannot get property "foo" without inject`，可选链拦
  * 不住。本插件把 settings / credentials / sessionTitle 都当可选能力，静态 inject
- * 只声明 sessions，所以这些服务必须走 `ctx.get(name)`。纯对象 mock 与旧宿主没有
+ * 只声明 sessions，所以这些服务必须走 `ctx.get(name)`。纯对象 mock 没有
  * `get()` 时才回落到属性访问。取不到时统一返回 null，调用方据此降级。
  */
 export function hostService(ctx, name) {
@@ -884,7 +876,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
     const pulse = getPulse()
     const base = getLatest()
     const activePulse = pulse && pulse.until > now ? pulse : undefined
-    const source = activePulse ?? base
+    const source = withProject(activePulse ?? base)
     // One entry per tracked session for the stacked-bubble view. The active
     // PULSE overlay (success / error flash) overrides its own session's entry
     // so the flash lands on the right bubble, not on the primary.
@@ -1027,8 +1019,8 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
       mood: activePulse?.mood ?? source?.mood ?? '06',
       phase: source?.phase ?? 'no-session',
       message: activePulse?.message ?? source?.message ?? '蕾米埃尔待机中~',
-      detail: activePulse?.detail ?? source?.detail ?? 'DSH',
-      project: base?.project ?? undefined,
+      detail: source?.detail ?? 'DSH',
+      project: source?.project ?? base?.project,
       task: base?.task ?? undefined,
       progress: base?.progress ?? undefined,
       pulseUntil: activePulse ? activePulse.until : 0,
@@ -1190,35 +1182,17 @@ function sseHeaders(res) {
   })
 }
 
-/**
- * 本机监听器的 origin。
- *
- * DSH 0.2.1 起 `webServer` 暴露 `getOrigin()`：协议（含 `--tls`）、绑定地址的
- * URL 形式与端口都由宿主给出。此前插件写死 `http://127.0.0.1:<port>`，一旦部署
- * 绑到 `::1`、LAN 字面量或 HTTPS 监听，桌面悬浮窗就指向一个没在监听（或协议
- * 不对）的地址。旧宿主没有该方法时回落原值。
- * @param httpCtx - 提供 webServer 的宿主上下文。
- * @param port - webServer 监听端口（旧宿主回退用）。
- */
-export function listenerOrigin(httpCtx, port) {
+/** 使用宿主实际监听的协议和地址。尚未绑定时，仅凭端口无法确定可用的 URL。 */
+export function listenerOrigin(httpCtx) {
   try {
-    const origin = httpCtx?.webServer?.getOrigin?.()
-    if (typeof origin === 'string' && origin) {
-      // 宿主半初始化时可能给出半成品；只接受可解析的 http(s) origin。
-      try {
-        const url = new URL(origin)
-        if ((url.protocol === 'http:' || url.protocol === 'https:') && url.host) return origin
-      } catch { /* 解析失败：走端口回退 */ }
-    }
-  } catch { /* 未绑定或旧宿主无此方法 */ }
-  const fallbackPort = Number(port)
-  if (!Number.isInteger(fallbackPort) || fallbackPort <= 0 || fallbackPort > 65535) return ''
-  return `http://127.0.0.1:${fallbackPort}`
+    const url = new URL(httpCtx.webServer.getOrigin())
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin
+  } catch { /* 未绑定或监听地址无法表示为 URL */ }
+  return ''
 }
 
 /**
- * 宿主对外广告的应用 URL：优先 `webApp.getAdvertisedUrl()`（0.2.1 新增，
- * 已含 `--public-url`，无则回落到监听地址），供「在浏览器打开 DSH」使用。
+ * 「在浏览器打开 DSH」优先使用宿主公布的应用 URL，包含 --public-url 设置。
  * @param httpCtx - 宿主上下文。
  * @param fallback - 无 webApp 服务时的回落值。
  */
@@ -1226,7 +1200,7 @@ export function advertisedOrigin(httpCtx, fallback) {
   try {
     const advertised = httpCtx?.get?.('webApp')?.getAdvertisedUrl?.()
     if (typeof advertised === 'string' && advertised) return advertised
-  } catch { /* 旧宿主无 webApp */ }
+  } catch { /* webApp 不可用 */ }
   return fallback
 }
 
@@ -1459,9 +1433,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       if (message.state === PetState.SUCCESS && message.sessionId) {
         completionQueue.set(message.sessionId, {
           sessionId: message.sessionId,
-          // 与 reducer 的 SUCCESS 文案同池（status-copy.js success）；种子取
-          // sessionId 保持确定性（Date.now() 每次随机）。允许与 reducer/client
-          // 端变体不同，池一致性由防漂移测试保证。
+          // 用会话 ID 作为种子，让同一会话的兜底文案保持稳定。
           message: message.message ?? statusCopy('success', message.sessionId ?? ''),
           detail: message.detail ?? '任务已完成',
           project: message.project,
@@ -1537,40 +1509,26 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   // 网页端上报的当前会话：按标签页独立 TTL，宿主退出/页面崩溃后不残留僵尸 id。
   // 快照与「当前会话失败即已读」判定共用这一个口径。
   const currentSessionNow = () => currentSessionStore.current()
-  // 工作区标题来自宿主 workspaceRegistry（用户可在侧边栏改名），不随会话事件
-  // 下发；按会话 cwd 的规范化路径映射，并做短 TTL 缓存，改名后几秒内生效。
-  const WORKSPACE_TITLE_TTL_MS = 3000
-  let workspaceTitles = new Map()
-  let workspaceTitlesAt = 0
-  let workspaceTitlesLoading = false
-  const workspaceKey = (path) => String(path || '').replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()
-  const refreshWorkspaceTitles = () => {
-    const now = Date.now()
-    if (workspaceTitlesLoading || now - workspaceTitlesAt < WORKSPACE_TITLE_TTL_MS) return
-    workspaceTitlesAt = now
-    let registry
-    try { registry = ctx.get('workspaceRegistry') } catch { registry = undefined }
-    if (!registry || typeof registry.list !== 'function') return
-    workspaceTitlesLoading = true
-    Promise.resolve()
-      .then(() => registry.list())
-      .then((list) => {
-        const next = new Map()
-        for (const workspace of list || []) {
-          if (!workspace || typeof workspace.path !== 'string' || !workspace.title) continue
-          next.set(workspaceKey(workspace.path), String(workspace.title))
-        }
-        workspaceTitles = next
-      })
-      .catch(() => {})
-      .finally(() => { workspaceTitlesLoading = false })
-  }
+  // 0.4 允许工作区共用目录，也允许会话移出原工作区。按归属查找，
+  // 没有归属时保留卡片自己的 cwd 末段，不用路径反查其它工作区。
+  let workspaceTitles
   const workspaceTitleOf = (sessionId) => {
-    refreshWorkspaceTitles()
-    let cwd
-    try { cwd = ctx.sessions?.get?.(sessionId)?.header?.cwd } catch { cwd = undefined }
-    if (!cwd) return undefined
-    return workspaceTitles.get(workspaceKey(cwd))
+    const registry = hostService(ctx, 'workspaceRegistry')
+    if (!registry) return
+    try {
+      if (typeof registry.resolveBySession === 'function') return registry.resolveBySession(sessionId)?.title
+      // 0.3 只能枚举成员。流式输出期间复用索引，工作区变更时立即失效。
+      if (workspaceTitles?.registry !== registry || workspaceTitles.until <= Date.now()) {
+        const titles = new Map()
+        for (const workspace of registry.list()) {
+          for (const id of workspace.sessionIds) {
+            if (!titles.has(id)) titles.set(id, workspace.title)
+          }
+        }
+        workspaceTitles = { registry, titles, until: Date.now() + 3000 }
+      }
+      return workspaceTitles.titles.get(sessionId)
+    } catch { /* 工作区服务尚未就绪 */ }
   }
   const computerRequests = new Set()
   const visibleStates = () => {
@@ -1601,7 +1559,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     getCurrent: () => currentSessionNow(),
     getTheme: () => (Date.now() - reportedHostThemeAt < HOST_THEME_TTL_MS ? reportedHostTheme : ''),
     getSessionTitle: (sessionId) => readSessionTitle(ctx, sessionId),
-    getProject: (sessionId) => workspaceTitleOf(sessionId),
+    getProject: workspaceTitleOf,
   })
 
   const hub = createStreamHub({
@@ -1610,6 +1568,16 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     onClientsChanged: () => { if (hubRef) hubRef.broadcast() },
   })
   hubRef = hub
+  // domain/changed 早于实体完成赋值。等本轮写入结束，再向网页和桌面推送新标题。
+  let workspaceRefresh
+  const offWorkspace = eventCtx.on('domain/changed', (change) => {
+    if (change.domain !== 'workspace' || change.table !== 'workspaces' || workspaceRefresh) return
+    workspaceRefresh = setImmediate(() => {
+      workspaceRefresh = undefined
+      workspaceTitles = undefined
+      hub.broadcast()
+    })
+  }, { global: true })
   // 无网页在线时的点击卡兜底：只保留最新一条，下一个 SSE 订阅者握手时重放
   const pendingActions = createPendingActionStore()
 
@@ -1669,6 +1637,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     // 但 states() 已经少了这张卡，必须照样推快照。
     hub.broadcast()
   }
+  // followSessionReading 串行处理记录，删除通知可使正在等待的那一次冷读失效。
+  let readingSessionId
   const syncReading = async (records, baseline, signal) => {
     let changed = false
     if (baseline) {
@@ -1693,11 +1663,15 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       }
       let session = ctx.sessions?.get?.(sessionId)
       if (!session && !completionQueue.has(sessionId)) {
+        readingSessionId = sessionId
         try {
           session = await hostService(ctx, 'sessionPersistence')?.stat?.(sessionId, { signal })
+          if (readingSessionId !== sessionId) continue
         } catch {
           if (signal.aborted) return
           continue
+        } finally {
+          readingSessionId = undefined
         }
         if (signal.aborted) return
         if (!session || completedTurn < (reducer.sessions.get(sessionId)?.turn ?? 0)) continue
@@ -1719,12 +1693,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
   }
   ctx.inject?.(['sessionStatus'], scope => followSessionReading(scope, syncReading, logger))
   // timed 提问：阻塞式 schema 不会进 userQuestions 投影，只有 timed 模式在前台
-  // 等待结束后仍可回答，投影里保留 state==='continued' 的条目。宿主投影服务可能
-  // 不存在（0.2.1 或未挂载），取不到就静默跳过，绝不影响既有渲染。
+  // 等待结束后仍可回答，投影里保留 state==='continued' 的条目。未挂载投影服务时跳过。
   const syncAnswerable = (session) => {
     if (reducer.includeSubagents !== true && isSubagent(session)) return []
     const projections = hostService(eventCtx, 'sessionProjections') ?? hostService(ctx, 'sessionProjections')
-    const read = projections?.getProjections ?? projections?.snapshot
+    const read = projections?.getProjections
     if (typeof read !== 'function') return []
     let active
     try {
@@ -1759,14 +1732,28 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     if (outgoing.length || currentFailed || clearedQuestion || eventType === 'session/title'
       || eventType === 'approval/asked' || eventType === 'approval/decided') hub.broadcast()
   }, { global: true })
-  const offDisposed = eventCtx.on('session/disposed', (session) => {
-    const sessionId = completionSessionIdOf(session)
-    const clearedQuestion = clearComputerRequests(sessionId)
-    dropCompletion(session)
+  const disposeSession = (sessionId) => {
+    if (!sessionId) return
+    clearComputerRequests(sessionId)
+    completionQueue.delete(sessionId)
+    subagentSessionIds.delete(sessionId)
+    if (pulse?.sessionId === sessionId) pulse = null
     watchdog.end(sessionId)
-    const outgoing = reducer.disposeSession(session)
-    for (const message of outgoing) onMessage(message)
-    if (outgoing.length || clearedQuestion) hub.broadcast()
+    for (const message of reducer.disposeSession({ id: sessionId })) onMessage(message)
+  }
+  const offDisposed = eventCtx.on('session/disposed', (session) => {
+    disposeSession(completionSessionIdOf(session))
+    hub.broadcast()
+  }, { global: true })
+  // 冷会话可能从未触发 disposed。只清理宿主确认已删除的成员，归档和删除失败不走这里。
+  const offDeleted = eventCtx.on('workspace/session-deleted', ({ sessionIds }) => {
+    for (const id of sessionIds) {
+      if (readingSessionId === id) readingSessionId = undefined
+      currentSessionStore.discard(id)
+      pendingActions.discard(id)
+      disposeSession(id)
+    }
+    hub.broadcast()
   }, { global: true })
   const offStream = eventCtx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (frame?.type !== 'chunk' || !agent?.session) return
@@ -1885,7 +1872,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           retryTimer.unref?.()
         }
       }
-      const localOrigin = () => listenerOrigin(httpCtx, httpCtx.webServer.port)
+      const localOrigin = () => listenerOrigin(httpCtx)
       const openDshPage = async (res) => {
         try {
           const base = new URL(advertisedOrigin(httpCtx, localOrigin()))
@@ -2436,7 +2423,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
       // 一键更新会替换插件目录内的文件：先停掉桌宠窗并等进程退出，避免窗口
       // 进程在更新期间继续占用旧页面/运行时（Runtime 本身现已缓存在包外）。
       setSelfUpdateHooks({
-        manager: hostService(httpCtx, 'pluginManager'),
+        manager: () => hostService(httpCtx, 'pluginManager'),
         stopDesktopWindow: async (reason = 'self-update') => {
           stopDesktop(reason, desktopModeNow ? 'updating' : 'off')
           const results = await Promise.all(closingWindows.values())
@@ -2476,7 +2463,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         desktopDisposed = true
         unwatchDesktop()
         stopDesktop('dsh-host-stop')
-        // 宿主退出时终止进行中的 pnpm/git：孤儿进程会把 node_modules 改成
+        // 宿主退出时终止进行中的 git：孤儿进程可能将本地链接目录改成
         // 半成品，下一次启动插件加载直接崩溃
         killActiveUpdate()
       })
@@ -2485,8 +2472,11 @@ function mount(ctx, config = {}, eventCtx = ctx) {
 
   ctx.effect(() => () => {
     clearInterval(watchdogTimer)
+    clearImmediate(workspaceRefresh)
+    offWorkspace?.()
     offEvent?.()
     offDisposed?.()
+    offDeleted?.()
     offStream?.()
     offQuestions?.()
     computerRequests.clear()
