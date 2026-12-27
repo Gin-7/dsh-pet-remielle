@@ -17,6 +17,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { dirname, sep } from 'node:path'
 import { existsSync, readFileSync } from 'node:fs'
@@ -218,18 +219,17 @@ export async function githubReachable() {
   return false
 }
 
-export function resolveInstall() {
-  const here = fileURLToPath(import.meta.url)
-  const pkgDir = dirname(dirname(here))
-  let version = '0.0.1'
+export function resolveInstall(pkgDir = dirname(dirname(fileURLToPath(import.meta.url)))) {
+  let version
   try {
     const pj = JSON.parse(readFileSync(`${pkgDir}/package.json`, 'utf8'))
     if (pj && typeof pj.version === 'string') version = pj.version
-  } catch { /* keep default */ }
+  } catch { /* 包正在替换时版本可能暂不可读，不能用占位版本断言更新成功。 */ }
   const marker = `${sep}node_modules${sep}`
   const idx = pkgDir.indexOf(marker)
-  if (idx === -1) return { mode: 'link', repoDir: pkgDir, version }
-  return { mode: 'github', profileDir: pkgDir.slice(0, idx), version }
+  // 只在源码仓库根目录允许 git pull。由 DSH 安装的 Git 包和注册表包都交给管理器辨认。
+  if (idx === -1 && existsSync(`${pkgDir}/.git`)) return { mode: 'link', repoDir: pkgDir, version }
+  return { mode: 'managed', profileDir: idx === -1 ? undefined : pkgDir.slice(0, idx), version }
 }
 
 // ---- 更新进度（环形缓冲 + 实时端点） ----
@@ -255,8 +255,16 @@ function pushProgressOutput(text) {
   updateProgress.lastActivityAt = Date.now()
 }
 
-function beginUpdateProgress() {
-  updateProgress = { running: true, startedAt: Date.now(), lastActivityAt: Date.now(), tail: [] }
+function beginUpdateProgress(req) {
+  const id = req.headers?.['x-remielle-update-id']
+  const requestId = typeof id === 'string' && /^[a-zA-Z0-9_-]{12,64}$/.test(id) ? id : randomUUID()
+  updateProgress = { running: true, requestId, startedAt: Date.now(), lastActivityAt: Date.now(), tail: [] }
+}
+
+// 官方事件只表示步骤。成功、失败和恢复结果一律由 updateBundle 的最终返回值写入。
+export function trackUpdateStep(progress) {
+  if (!updateProgress.running || progress?.requestId !== updateProgress.requestId) return
+  updateProgress.step = progress.step
 }
 
 function endUpdateProgress() {
@@ -267,6 +275,9 @@ function endUpdateProgress() {
 export function getUpdateProgress() {
   return {
     running: updateProgress.running,
+    requestId: updateProgress.requestId,
+    step: updateProgress.step,
+    result: updateProgress.result,
     elapsedMs: updateProgress.running ? Date.now() - updateProgress.startedAt : 0,
     outputTail: updateProgress.tail.join('\n'),
   }
@@ -421,7 +432,7 @@ export function infoHandler(req, res) {
   }
   try {
     const info = hooks.resolveInstall()
-    const needsReinstall = needsCleanReinstallFor(info.version)
+    const needsReinstall = !!info.version && needsCleanReinstallFor(info.version)
     const linked = info.mode === 'link'
     const source = linked ? 'git' : updateManager() ? 'plugin-manager' : 'unavailable'
     const cmd = needsReinstall
@@ -445,6 +456,26 @@ export function infoHandler(req, res) {
   }
 }
 
+// Git 安装更新必须固定同源提交，只有官方详情页有可选目标。不要把它当作本地源码链接。
+async function registryVersions(manager) {
+  if (typeof manager.listBundles === 'function') {
+    const bundles = await manager.listBundles({ names: [PKG] })
+    const bundle = bundles.find(entry => entry.name === PKG)
+    if (bundle?.update === 'git') {
+      return { status: 'git', reason: '此插件从 Git 安装，请在 DSH 插件页面选择同一仓库的更新。' }
+    }
+    if (bundle?.update !== 'registry') {
+      return { status: 'unsupported', reason: '此安装来源不支持注册表更新，请在 DSH 插件页面查看详情。' }
+    }
+  }
+  return manager.listVersions(PKG, {})
+}
+
+function candidate(list, requested) {
+  return list.versions.find(entry => entry.bundle && !entry.incompatible && !entry.deprecated
+    && !entry.prerelease && (!requested || entry.version === requested))
+}
+
 export async function checkHandler(req, res) {
   if (!localHostOk(req)) {
     json(res, 403, { ok: false, error: 'forbidden: check route is local-only' })
@@ -459,14 +490,23 @@ export async function checkHandler(req, res) {
     if (info.mode !== 'link') {
       const manager = updateManager()
       if (!manager) return json(res, 503, { ok: false, error: MANAGER_UNAVAILABLE, updateSource: 'unavailable' })
-      const list = await manager.listVersions(PKG, {})
+      const list = await registryVersions(manager)
       if (list.status !== 'listed') {
-        json(res, 200, { ok: false, error: list.reason, updateSource: 'plugin-manager' })
+        json(res, 200, { ok: false, status: list.status, error: list.reason, updateSource: 'plugin-manager' })
         return
       }
-      const version = list.versions.find((entry) => entry.bundle && !entry.incompatible && !entry.deprecated && !entry.prerelease)
+      const version = candidate(list)
+      const omitted = list.omitted ?? 0
+      if (!version && (list.versions.length || omitted)) {
+        const blocked = list.versions.some(entry => !entry.prerelease && entry.incompatible)
+        const error = blocked ? '新版与当前 DSH 版本不兼容。' : '已检查的版本中没有可安装的正式版。'
+        return json(res, 200, {
+          ok: false, status: blocked ? 'incompatible' : 'no-stable', updateSource: 'plugin-manager', omitted,
+          error: error + (omitted ? `另有 ${omitted} 个版本未列出。` : ''),
+        })
+      }
       json(res, 200, {
-        ok: true, latest: version?.version ?? list.installed, notes: '',
+        ok: true, status: version ? 'available' : 'latest', latest: version?.version ?? list.installed, notes: '',
         updateSource: 'plugin-manager', needsCleanReinstall: false,
       })
       return
@@ -490,7 +530,7 @@ export async function checkHandler(req, res) {
       json(res, 200, { ok: false, error: 'network unreachable', direct, proxiesUp })
       return
     }
-    json(res, 200, { ok: true, ...remote, needsCleanReinstall: needsCleanReinstallFor(info.version) })
+    json(res, 200, { ok: true, ...remote, updateSource: 'git', needsCleanReinstall: needsCleanReinstallFor(info.version) })
   } catch (err) {
     json(res, 500, { ok: false, error: 'check failed: ' + String(err && err.message ? err.message : err) })
   }
@@ -553,7 +593,7 @@ export async function updateHandler(req, res) {
     return
   }
   // 首次 await 前占用更新状态，覆盖停窗、执行和收尾；拒绝的请求不能重置进度。
-  beginUpdateProgress()
+  beginUpdateProgress(req)
   let outcome = 'unchanged'
   // 全量兜底：更新链路上任何意外异常（如包目录正处于被替换的中间态）
   // 都必须落成 500 响应——异步路由抛未处理拒绝会直接拖垮宿主进程
@@ -576,25 +616,34 @@ export async function updateHandler(req, res) {
         if (raw.length > 8192) throw new Error('更新请求过大')
       }
       const requested = raw ? JSON.parse(raw).version : undefined
-      const list = await manager.listVersions(PKG, {})
+      const list = await registryVersions(manager)
       if (list.status !== 'listed') throw new Error(list.reason)
-      const version = list.versions.find((entry) => entry.bundle && !entry.incompatible && !entry.deprecated
-        && (requested ? entry.version === requested : !entry.prerelease))
+      const version = candidate(list, requested)
       if (!version) throw new Error('没有可更新的兼容版本，请在 DSH 插件页面检查')
       await quiesceDesktopWindow()
       outcome = 'update-failed'
-      const answer = await manager.updateBundle(PKG, version.version, { registry: list.registry })
+      const answer = await manager.updateBundle(PKG, version.version, {
+        registry: list.registry, requestId: updateProgress.requestId,
+      })
       const result = answer.result
       const success = ['applied', 'restart-required']
-      const ok = success.includes(result.application)
+      const ok = !answer.restore && success.includes(result.application)
       if (ok) outcome = result.application
       else if (success.includes(answer.restore?.application)) outcome = answer.restore.application
-      else if (answer.step === 'check' && result.changed === false) outcome = 'unchanged'
-      const diagnostic = result.error?.diagnostic || result.error?.message || result.error?.code
+      else if (!answer.restore && result.changed === false) outcome = 'unchanged'
+      updateProgress.result = {
+        ok, target: answer.to ?? version.version, application: result.application, restore: answer.restore?.application,
+      }
+      const diagnostic = result.pendingBuilds?.length
+        ? '有安装脚本等待确认，请在 DSH 插件页面查看并处理。'
+        : result.error?.diagnostic || result.error?.message || result.error?.code
+      const recovery = answer.restore?.application === 'applied' ? '已恢复原版本。'
+        : answer.restore?.application === 'restart-required' ? '已恢复原版本，重启 DSH 后生效。'
+          : '原版本未能恢复，请在 DSH 插件页面检查安装状态。'
       json(res, ok ? 200 : 500, {
-        ok, updateSource: 'plugin-manager', application: result.application,
+        ...updateProgress.result, updateSource: 'plugin-manager',
         output: ok ? `DSH 已更新 ${PKG}：${answer.from} → ${answer.to}。${result.application === 'restart-required' ? '重启 DSH 后生效。' : '已应用。'}`
-          : `${diagnostic || '更新失败'}${answer.restore ? `；原版本恢复状态：${answer.restore.application}` : ''}`,
+          : [answer.restore && recovery, diagnostic || '更新失败'].filter(Boolean).join('\n'),
       })
       return
     }
@@ -603,6 +652,7 @@ export async function updateHandler(req, res) {
     outcome = 'update-failed'
     let result = await hooks.run('git', ['-C', info.repoDir, 'pull'], info.repoDir)
     if (result.ok) outcome = 'restart-required'
+    updateProgress.result = { ok: result.ok, application: result.ok ? 'restart-required' : 'failed' }
     if (result.ok && typeof hooks.onUpdateSuccess === 'function') {
       try {
         const note = hooks.onUpdateSuccess()
@@ -617,7 +667,7 @@ export async function updateHandler(req, res) {
           : `\n\n⚠️ 自检：当前安装完整性异常（${integrity.problems.join('；')}）——旧版本重启后可能无法加载，建议到 GitHub Releases 按指引手动重装。`
       } catch { /* 自检失败不影响原有错误响应 */ }
     }
-    json(res, result.ok ? 200 : 500, { ok: result.ok, output: result.output.slice(-6000) })
+    json(res, result.ok ? 200 : 500, { ...updateProgress.result, updateSource: 'git', output: result.output.slice(-6000) })
   } catch (err) {
     try { json(res, 500, { ok: false, output: 'update failed: ' + String(err && err.message ? err.message : err) }) } catch { /* response already sent */ }
   } finally {

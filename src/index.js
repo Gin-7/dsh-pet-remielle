@@ -29,7 +29,7 @@ import { electronArtifact, ensureElectronRuntime, isUsableElectronRoot, missingR
 import { clearRuntime, runtimeInfo, userDataDirOf } from './runtime-info.js'
 import {
   CHECK_ENDPOINT, UPDATE_ENDPOINT, PROGRESS_ENDPOINT, INFO_ENDPOINT,
-  checkHandler, updateHandler, progressHandler, infoHandler, setSelfUpdateHooks, killActiveUpdate, getUpdateProgress,
+  checkHandler, updateHandler, progressHandler, infoHandler, setSelfUpdateHooks, killActiveUpdate, getUpdateProgress, trackUpdateStep,
 } from './self-update.js'
 import {
   DEFAULT_PET_ID,
@@ -2548,6 +2548,8 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         'dsh-pet-remielle: pet sticker assets',
       )
       // ---- self-update routes (version check + one-click update) ----
+      httpCtx.effect(() => eventCtx.on('plugin-manager/update-state', trackUpdateStep, { global: true }),
+        'dsh-pet-remielle: 官方插件更新步骤')
       // 一键更新会替换插件目录内的文件：先停掉桌宠窗并等进程退出，避免窗口
       // 进程在更新期间继续占用旧页面/运行时（Runtime 本身现已缓存在包外）。
       setSelfUpdateHooks({
