@@ -9,10 +9,10 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 - Multi-pet registry + status bubbles (project / phase / tasks / progress in real time)
 - SSE live push + optional desktop floating window (bundled Electron, transparent & always-on-top)
 - Double-click drawing: brush-reveal artwork (drawing → satisfied → fade-out)
-- Built-in version check + one-click incremental update
+- Compatible updates through the DSH plugin manager
 - Shared settings in Settings and the plugin detail page (appearance / pets / behavior / desktop float / about)
 
-> Compatible with the DeepSeek Harness web profile and its forks on DSH 0.3.x (including prereleases) and 0.4.0-alpha.1 through 0.4.0. Requires Node.js `>=24.22.3`. Desktop mode is off by default and can be enabled anytime.
+> The DeepSeek Harness web profile requires Node.js `>=24.22.3` for this plugin. The manifest accepts DSH 0.3.x (including prereleases) and 0.4.0-alpha.1 through 0.4.0. Web tests cover 0.3.0-alpha.1, 0.3.0-rc.1 through rc.5, 0.4.0-alpha.1 through alpha.3 and 0.4.0-rc.1. Desktop mode is off by default.
 
 ---
 
@@ -28,6 +28,8 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Live push | SSE stream (auto-reconnect + polling fallback) |
 | Status bubble | Adaptive two-layer deck on both the in-page pet and the desktop window: top status card + `+N` summary backboard; message + detail (project · completed x/y · phase) |
 | Session actions | Click a card, `?`, or `!` to open its session. When no web client is connected, the desktop card opens DSH in your system browser |
+| Pauses | On DSH 0.4 the timer restarts after the last overlapping pause ends. A pause alone shows no approval button. DSH 0.3 lacks general pause events but still reports approvals and questions. After three quiet minutes the pet checks for running work, queued messages and pending input |
+| Task progress | Reconnecting or re-enabling the pet restores the current turn’s checklist. Clearing the list removes progress. Old lists never reopen a completed turn |
 | Tool approvals | `✓` allows the current request once through the DSH approval API. If the request changes or cannot be verified, the pet only opens the session for review |
 | Computer Use | The pet alerts you to the first-use notice (DSH 0.3.0-rc.3 and later), app access requests and system input requests. Click the pet to open the session, then acknowledge the notice or review permissions in DSH |
 | Unread reminders | DSH `sessionStatus` synchronizes web and desktop reminders. A green dot marks completed or stopped background turns. Stopped turns show a neutral unread message. A pink ring marks errors |
@@ -37,7 +39,7 @@ A multi-pet web desktop pet **driven by real DSH session events** — it tracks 
 | Today usage | Two modes: ledger (default, token-free, balance-delta) / real-time token (platform usage API + peak/off-peak pricing, exact) |
 | Desktop float | Bundled Electron transparent always-on-top window (opt-in) |
 | Multi-pet | Plugins → Remielle Desktop Pet → Pets (registry + switch active pet) |
-| Version update | Built-in check + one-click incremental update |
+| Updates | Check compatible versions, follow progress or open the DSH plugin details from About |
 
 ---
 
@@ -81,10 +83,10 @@ assets/pets/<id>/pics/<n>.png      Artwork images (double-click to pop, n starts
 For **DSH / DeepSeek Harness** (including Fairy and other DSH-based forks) web profile.
 
 ```powershell
-# Option 1: npm registry (recommended, one-click incremental update)
+# Option 1: npm registry (recommended for one-click updates)
 dsh plugin --profile web add dsh-pet-remielle
 
-# Option 2: GitHub repository (build install, no version check)
+# Option 2: GitHub repository (DSH checks compatibility after installation)
 dsh plugin --profile web add github:Gin-7/dsh-pet-remielle
 
 # Option 3: Local directory (dev/debug, link install)
@@ -100,12 +102,15 @@ Plugin row id: `dsh-pet-remielle`. Uninstalling removes everything cleanly.
 
 ## Updating
 
-Built-in update check in Plugins → Remielle Desktop Pet → About + bottom-right update bubble: registry installs use the official DSH plugin manager to find compatible versions and update them, including its failure restoration. The DSH Plugins page is also available from the update card.
+If you have already upgraded to DSH 0.4, the version check may prevent Remielle 0.4.11 from starting. You can update directly to 0.4.12 from the DSH plugin page without uninstalling first.
+
+Open Pet Management → About or the plugin details to check for updates. For registry installs, the pet shows progress reported by DSH. The pet and update card may briefly disappear during a live update. Keep the tab open to see the installation or recovery result when the plugin reloads. If you reload the page or lose the connection before seeing a result, check the installed version on the DSH plugin page.
 
 | Install type | Pet version | Update method |
 |---|---|---|
-| Local link | ≥ 0.3.0 | One-click `git pull` (incremental) |
-| npm registry | ≥ 0.3.0 | The DSH plugin manager selects and installs compatible versions. Updates wait until the manager is available |
+| npm registry | ≥ 0.3.0 | Select a compatible, stable, non-deprecated release listed by DSH. The pet explains when the manager or a suitable version is unavailable |
+| DSH-managed Git install | ≥ 0.3.0 | Choose an update from the same repository on the DSH plugin page |
+| Local source link | ≥ 0.3.0 | Use `git pull` only for a checkout with `.git` outside `node_modules` |
 | Any type | < 0.3.0 | **No auto-update**: package/row-id changed since 0.3.0 — must fully uninstall then reinstall |
 
 > **Why?** Before 0.3.0 there were package/row-id renames (before 0.2.0 it was `@dsh-external/dsh-client-ui-pet-remielle`, from 0.2.0–0.3.0 it was `dsh-pet-remielle`). `git pull`/`pnpm update` can't cross that boundary, so versions below 0.3.0 must be uninstalled first (otherwise you get `loaded without registering … via __ModuleLoader__.load` errors):
@@ -134,7 +139,8 @@ dsh plugin --profile web add dsh-pet-remielle
 - Window supports dragging (position remembered), scroll-wheel zoom, double-click drawing, right-click menu.
 - The independent window uses a private local channel for assets, state and configuration. It does not need browser login cookies; the in-page pet stays visible until the first frame loads and the window is visible.
 - The desktop pet shares the web pet’s stacked cards, balance toggle and tooltips. `✓` requires a connected web client to allow a request once. Offline approvals are never replayed.
-- Known limit: the sidebar “pending content” green-dot feed is synced only while a **web client is online**. Reminders that appear while the page is closed may be missing from the desktop bubble until the page is opened again.
+- The host follows read status via `sessionStatus.follow`. The desktop pet can receive unread reminders while the web page is closed. Releasing the session preserves confirmed unread marks. Reading the session or receiving a permanent deletion event clears its reminder.
+- Navigation waits up to five seconds for the workspace and session list. New input cancels the wait. Approval actions run at most once.
 - The desktop window compensates UI size from the system scale so it matches the in-page pet.
 - Double-click drawing: artwork appears in a **desktop top-right** independent window, brush-reveal along the diagonal, then "Pleased → fade-out".
 - Right-click menu: switch to web mode, lock, bubble toggle, size, drawing, etc.
@@ -164,9 +170,10 @@ On Windows, if Electron exits with `0x80000003` before the window is ready, Remi
 - **On Windows**, the pet can restore the original browser window when exactly one page is connected. A bundled PowerShell script identifies it by a temporary title marker. No browser extension is required. If a Firefox page with a draft becomes visible without a focus event, the pet checks that the window is in front and the request is still pending before switching sessions.
 - **Background tabs** can open in a new window if the original window cannot be found. This requires a standard installation of Edge, Chrome or Firefox, a loopback address and the same browser profile. The original tab only tries to close once the target conversation is visible and focused. Chrome also requires confirmation from Windows. Edits, drafts, dialogs and multiple history entries keep the original tab open. Script restrictions or browser policies may require you to switch or close tabs manually.
 - **Double-click pet**: enter drawing animation; after completion a artwork pops up (screen top-right) and fades out.
-- **Right-click pet**: the **same menu** in-page and in the desktop window (same width and order, sliders aligned) — character size / opacity / mirror / lock position / pause animation / show bubble / drawing / reset position / desktop float mode. "Reset position" clears both the in-page and the desktop-window position at once; "Pause animation" freezes on the **currently displayed frame** (not the first frame) — exact on secure contexts (`127.0.0.1` / `localhost` / https), falls back to the first frame over plain-HTTP LAN addresses; resuming replays the GIF from frame 0 (an inherent consequence of re-assigning `src` — `<img>` cannot seek to a given frame).
-- **Full settings (Settings → Pet Management / plugin detail page)**: enable / hide pet, pet management, respond to sub-agents, usage mode and platform token, bubble sub-toggles and bubble-scaling details — these are either low-frequency or would remove their own entry point (hide pet), so they stay out of the right-click menu.
-- **Both ends share one theme source**: the in-page menu/bubbles and the desktop window use the **same colours** and follow the **same** theme — the page reports the host theme (`body[data-ds-dark-theme]`) and the desktop window colours itself from that report; with no web client online (or the report expired) it falls back to the **system** light/dark setting, which stays a sensible default for a standalone window. Rows, order and geometry match item by item as well (a toggle's check mark never changes its row height), and a cross-file assertion pins the colours.
+- **Right-click the pet** to adjust size and opacity, mirror the image, lock the position, pause animation, toggle bubbles, draw, reset both positions or switch desktop mode. The web pet uses the DSH overlay and context menu when available. Focus it and press Shift+F10 for keyboard access. Desktop mode and hosts without the menu service use the built-in menu. Pause freezes the current frame in secure contexts and the first frame over plain LAN HTTP. Playback resumes from frame zero.
+- **Settings → Pet Management** and the plugin details share the same controls. Use the arrow keys to move between DSH tabs. Sliders save on pointer or key release, loss of focus or panel close. Only Save writes the platform token to the DSH credential store.
+- **Lock position** toggles dragging. **Reset position** clears the saved positions for both the web pet and the desktop window.
+- **Theme sync** follows the DSH theme service, with the page’s dark-mode attribute as a fallback. The desktop window follows the reported color scheme and switches to the system preference when the report expires.
 - **Bubble paging**: with both status and usage on, the left dot or a wheel on the bubble switches between the status card and the balance page; stays on the current page, no auto-return.
 - **Scroll wheel (pet)**: resize character.
 - In-page pet menu can also launch the desktop window.
@@ -175,11 +182,12 @@ On Windows, if Electron exits with `0x80000003` before the window is ready, Remi
 
 ## Balance & Today Usage
 
-With both status and usage on, the left dot or a wheel on the bubble shows your DeepSeek account balance and today's spend (bubble shows "DeepSeek Balance ¥X" + "Today ¥X · Off-peak/Peak", the period is color-coded: green = off-peak, red = peak). Usage-only shows the balance page directly. Stays on the current page; does not auto-return to status.
+With both status and usage enabled, click the left dot or scroll on the bubble to see your balance and today’s spend. Usage-only mode opens the balance page directly. Disabling usage or bubbles stops polling.
 
-- **Balance**: from the official API `api.deepseek.com/user/balance` (credential `DEEPSEEK_API_KEY`). Auto-refreshes every 60s; switching to the balance page fetches once; rolling-number animation on changes; transient network blips keep the last known balance instead of flashing errors.
-- **Today usage · ledger (default, token-free)**: accumulates balance deltas into `$DSH_HOME/.dshp-usage.json` (cross-day reset & archive). No extra token needed, but it is an estimate — usage while DSH is off is not recorded.
-- **Today usage · real-time token (exact)**: after configuring the platform session token `DEEPSEEK_PLATFORM_TOKEN`, it queries the platform cost API (`platform.deepseek.com/api/v0/usage/by_api_key/cost`) and reads the platform's own per-hour CNY amount — no local pricing table, so DeepSeek price changes are followed automatically:
+- **Balance** uses the signed-in DSH account first, combining paid and bonus wallets within each currency. If the account is unavailable, the pet tries the official balance API with your API key. The `balanceSource` field in `/balance` reports `account` or `apikey`.
+- Balances refresh every 60 seconds. Transient failures show a marked previous value. Missing or rejected balance credentials clear the amounts. Both views clear and refresh their balances when DSH reports an account change.
+- **Ledger mode (default, token-free)** records decreases per currency in `$DSH_HOME/.dshp-usage.json` and archives daily totals. Legacy amounts without a currency are treated as CNY. An account change notification or a change of source resets only the baseline, preserving the day’s totals. The ledger stores no account ID, so switching accounts while DSH is stopped can skew estimates for the same source and currency.
+- **Real-time mode** uses the DSH login session first, then tries the platform token in the DSH credential store if needed. The platform cost API (`platform.deepseek.com/api/v0/usage/by_api_key/cost`) supplies hourly charges in CNY.
   - The bubble also shows the current period (off-peak / peak): on workdays peak is 09:00–12:00 and 14:00–18:00 Beijing time, while **Saturdays, Sundays and Chinese public holidays are off-peak all day** (weekends that are adjusted workdays still count as off-peak, matching the official rule). The holiday calendar falls back to a built-in table and silently refreshes a public calendar in the background (cached at `$DSH_HOME/.dshp-holidays-<year>.json`), issuing a year-only request on first use or after expiry
   - Falls back to ledger mode when the token is missing or invalid
 
@@ -195,7 +203,7 @@ With both status and usage on, the left dot or a wheel on the bubble shows your 
 |---|---|---|
 | enabled | true | Show the pet (hiding it immediately; plugin-manager bundle enablement is managed separately) |
 
-All other appearance/behavior options (size, opacity, mirror, lock, bubble, usage mode, desktop float, pause, hide, etc.) are shared between Settings → Pet Management and the plugin detail page, not duplicated in the Built-in Plugins list. The few that are instantly visible and high-frequency also appear in the right-click menu (list under "Usage") — both ends share one skeleton and one set of labels, so changing one means changing the other.
+Settings → Pet Management and the plugin detail page share the same controls. The web client reads synced fields and saves related changes together through DSH configuration forms. Read-only or rejected edits keep the last accepted settings. The plugin HTTP fallback only applies when the form service is absent. Pet registration and credentials use their own APIs.
 
 ## Settings and plugin detail page
 

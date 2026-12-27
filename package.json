@@ -1,6 +1,6 @@
 {
   "name": "dsh-pet-remielle",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "description": "蕾米埃尔（Remielle）桌宠 for DeepSeek Harness (DSH): session-event-driven sticker pet with status bubbles, SSE live updates, and a desktop floating window",
   "private": false,
   "type": "module",
@@ -32,7 +32,7 @@
     "prepublishOnly": "node scripts/build-client.mjs",
     "version": "node scripts/build-client.mjs && git add lib/client.js",
     "pretest": "node scripts/build-client.mjs",
-    "test": "node --test --experimental-test-isolation=none --test-timeout=10000 test/dsh-030.test.js test/dsh-040.test.js test/pet-reducer.test.js test/client-completion.test.js test/host-transport.test.js test/platform/desktop-channel.integration.test.js",
+    "test": "node --test --experimental-test-isolation=none --test-timeout=10000 test/dsh-030.test.js test/dsh-040.test.js test/dsh-040-state.test.js test/pet-reducer.test.js test/client-overlay.test.js test/settings-section.test.js test/client-remote-refresh.test.js test/balance.test.js test/balance-widget.test.js test/client-completion.test.js test/host-transport.test.js test/desktop-client.test.js test/desktop-window-ui.test.js test/pet-preload.test.js test/update-client.test.js test/self-update.test.js test/platform/desktop-channel.integration.test.js",
     "pretest:all": "node scripts/build-client.mjs",
     "test:all": "node --test --experimental-test-isolation=none --test-timeout=10000 \"test/**/*.test.js\"",
     "pretest:unit": "node scripts/build-client.mjs",
