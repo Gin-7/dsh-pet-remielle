@@ -14,7 +14,8 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   let nextTimer = 0
   const styleWrites = []
   let current = initialCurrent
-  let sessionListener
+  const sessionListeners = new Set()
+  const intervals = new Map()
   let stream
   let visibilityState = 'visible'
   let focused = true
@@ -155,8 +156,12 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     removeEventListener(name, listener) {
       windowListeners.set(name, (windowListeners.get(name) ?? []).filter((entry) => entry !== listener))
     },
-    setInterval() { return 1 },
-    clearInterval() {},
+    setInterval(listener, ms) {
+      const id = ++nextTimer
+      intervals.set(id, { listener, ms })
+      return id
+    },
+    clearInterval(id) { intervals.delete(id) },
     setTimeout(listener) {
       const id = ++nextTimer
       timers.push({ id, listener, cancelled: false })
@@ -183,8 +188,9 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   }
 
   loadClient(window, document, EventSourceStub, fetch, navigatorStub, BlobStub)
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }), Fragment: Symbol('Fragment') }
   const moduleExports = window.factory((id) => {
-    if (id === 'react') return { createElement: () => ({}), Fragment: Symbol('Fragment') }
+    if (id === 'react') return react
     throw new Error(`unexpected require: ${id}`)
   })
   const slots = {
@@ -195,7 +201,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     opened.push(sessionId)
     if (autoSelect) {
       current = sessionId
-      sessionListener?.()
+      for (const listener of [...sessionListeners]) listener()
     }
   }
   const sessions = {
@@ -206,8 +212,8 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
         return { byId }
       },
       subscribe(listener) {
-        sessionListener = listener
-        return () => { if (sessionListener === listener) sessionListener = undefined }
+        sessionListeners.add(listener)
+        return () => sessionListeners.delete(listener)
       },
     },
   }
@@ -235,6 +241,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     slots,
     sessions,
     remote,
+    on: services.on,
     get(name) {
       if (Object.hasOwn(services, name)) return services[name]
       if (name === 'uiWorkspace') return uiWorkspace
@@ -265,7 +272,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   }
   function select(sessionId) {
     current = sessionId
-    sessionListener?.()
+    for (const listener of [...sessionListeners]) listener()
   }
   function flushTitleTimers() {
     const queued = timers.splice(0)
@@ -273,8 +280,11 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
       if (!timer.cancelled) timer.listener()
     }
   }
-  function dispatchWindowEvent(name) {
-    for (const listener of windowListeners.get(name) ?? []) listener({})
+  function dispatchWindowEvent(name, event = {}) {
+    for (const listener of windowListeners.get(name) ?? []) listener(event)
+  }
+  function tickInterval(ms) {
+    for (const entry of [...intervals.values()]) if (entry.ms === ms) entry.listener()
   }
   function dispatchDocumentEvent(name) {
     for (const listener of documentListeners.get(name) ?? []) listener({})
@@ -295,9 +305,9 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     applyAgain: () => moduleExports.apply(makeCtx()),
     emitRemote: (name, ...args) => { for (const sub of [...remoteSubs]) if (sub.name === name) sub.cb(...args) },
     remoteSubs, roots: () => body.children.filter((child) => child.attrs && 'data-rm2-pet-root' in child.attrs && !child.removed).length,
-    beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent,
+    beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent, tickInterval,
     dispose: () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() },
-    elements, fetches, navigator: navigatorStub, opened, pollState, select, send,
+    elements, fetches, navigator: navigatorStub, opened, pollState, react, select, send,
     setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.length, window,
   }
 }

@@ -30,10 +30,11 @@ function createElement(type) {
   }
 }
 
-function load({ bundle = manifest.name, services = {}, ...responses } = {}) {
+function load({ bundle = manifest.name, services = {}, primitives, ...responses } = {}) {
   const data = { pets: { pets: [] }, config: {}, ...responses }
   const writes = []
   const effects = []
+  const cleanups = []
   let cursor = 0
   let state = []
   const React = {
@@ -50,10 +51,15 @@ function load({ bundle = manifest.name, services = {}, ...responses } = {}) {
       }]
     },
     useRef(current) { return React.useState({ current })[0] },
+    useId() { return React.useState('test-' + cursor)[0] },
     useEffect(effect) { effects.push(effect) },
   }
   const sandbox = {
-    module: {}, require(name) { assert.equal(name, 'react'); return React },
+    module: {}, require(name) {
+      if (name === '@deepseek-ai/dsh-client-ui-primitives/client' && primitives) return primitives
+      assert.equal(name, 'react')
+      return React
+    },
     RM_PLUGIN_PACKAGE: bundle, RM_PLUGIN_VERSION: '0.0.0',
     window: { addEventListener() {}, __rm2Markdown: markdown, __rm2BubbleTitle: bubbleTitle },
     document: { createElement, addEventListener() {} },
@@ -76,13 +82,19 @@ function load({ bundle = manifest.name, services = {}, ...responses } = {}) {
   }
   const render = component(sandbox.PetsSection)
   async function open(label) {
-    button(render(), label).onClick()
+    const tree = render()
+    const tabs = primitives?.SegmentedTabs && tree.find(n => n.type === primitives.SegmentedTabs)
+    if (tabs) tabs.props.onChange(tabs.props.items.find(item => item.label === label).value)
+    else button(tree, label).onClick()
     render()
-    for (const effect of effects) effect()
+    for (const effect of effects) {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    }
     await setImmediate()
     return render()
   }
-  return { sandbox, component, render, open, writes }
+  return { sandbox, component, render, open, writes, close() { for (const run of cleanups.splice(0)) run() } }
 }
 
 test('新旧宿主保留宠物管理入口，插件详情按完整包名复用同一设置页', () => {
@@ -116,6 +128,236 @@ test('新旧宿主保留宠物管理入口，插件详情按完整包名复用�
   }
 })
 
+test('同步配置字段按订阅更新并释放，缺值用表单补全，不读取或写入密钥', async () => {
+  const listeners = new Set()
+  const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn) }
+  let scale = 1.25
+  const form = { subscribe, getSnapshot: () => ({ status: 'ready', writable: true, value: { mirror: true, scale: 1, platformToken: 'private' } }) }
+  const { sandbox, writes } = load({ services: { configForms: { get: () => form } } })
+  sandbox.syncedSettings = {
+    scale: { get: () => scale, subscribe }, mirror: { getSnapshot: () => undefined, subscribe },
+    get platformToken() { throw new Error('不应访问密钥字段') },
+  }
+  const seen = []
+  const off = sandbox.watchSettings((value, writable) => seen.push([{ ...value }, writable]))
+  assert.equal(listeners.size, 3)
+  scale = 1.75
+  for (const fn of [...listeners].slice(1)) fn()
+  assert.deepEqual(seen, [[{ scale: 1.25, mirror: true }, true], [{ scale: 1.75, mirror: true }, true]])
+  off()
+  assert.equal(listeners.size, 0)
+  assert.equal(await sandbox.patchConfigFields({ platformToken: 'test' }), false)
+  assert.deepEqual(writes, [])
+})
+
+test('表单服务拒绝访问时不回退到 HTTP 写入，卸载后也不再写入', async () => {
+  const { sandbox, writes } = load({ services: { get configForms() { throw new Error('拒绝访问') } } })
+  const seen = []
+  const off = sandbox.watchSettings((_, writable) => seen.push(writable))
+  assert.deepEqual(seen, [false])
+  assert.equal(await sandbox.patchConfigFields({ mirror: true }), false)
+  off()
+  sandbox.pluginCtx = null
+  assert.equal(await sandbox.patchConfigFields({ mirror: true }), false)
+  assert.deepEqual(writes, [])
+})
+
+test('无表单时仅用 HTTP 补充缺失的普通字段，后续同步仍以订阅为准', async () => {
+  const { sandbox } = load({ config: { mirror: false, scale: 1.5, platformToken: 'private' } })
+  let update
+  let mirror = true
+  sandbox.syncedSettings = { mirror: { get: () => mirror, subscribe(fn) { update = fn } } }
+  const seen = []
+  const off = sandbox.watchSettings(value => {
+    seen.push({ ...value })
+    value.mirror = false
+  })
+  await setImmediate()
+  assert.deepEqual(seen.at(-1), { mirror: true, scale: 1.5 })
+  mirror = false
+  update()
+  assert.deepEqual(seen.at(-1), { mirror: false, scale: 1.5 })
+  off()
+})
+
+test('设置页走固定命名空间，拒写回滚，关联开关原子写入，权限撤回后禁止 HTTP 兜底', async () => {
+  const calls = []
+  const state = { status: 'ready', writable: true, value: { enabled: true, showBubbleUsage: false, showBubbleStatus: true } }
+  let update
+  const form = {
+    getSnapshot: () => state,
+    subscribe(listener) { update = listener },
+    async set(...args) { calls.push(args); return false },
+    async mutate(ops) { calls.push(structuredClone(ops)); return true },
+  }
+  const namespaces = []
+  const configForms = { get: ns => { namespaces.push(ns); return form } }
+  const { sandbox, render, open, writes } = load({ bundle: '@fork/dsh-pet-remielle', services: { configForms } })
+  await open('行为')
+  const control = label => render().find(n => n.type?.name === 'Switch' && n.props.label === label).props
+  control('启用桌宠').onChange(false)
+  assert.equal(control('启用桌宠').checked, false)
+  await setImmediate()
+  assert.equal(control('启用桌宠').checked, true)
+  assert.ok(render().some(n => n.props.role === 'alert'))
+  control('状态').onChange(false)
+  await setImmediate()
+  assert.deepEqual(calls, [['enabled', false], [
+    { op: 'set', path: ['showBubbleStatus'], value: false },
+    { op: 'set', path: ['showBubble'], value: false },
+  ]])
+  for (const status of ['ready', 'unavailable']) {
+    Object.assign(state, { status, writable: status === 'unavailable' })
+    update()
+    assert.equal(control('启用桌宠').disabled, true)
+    assert.equal(await sandbox.patchConfig('enabled', false), false)
+  }
+  Object.assign(state, { status: 'ready', writable: true })
+  form.set = async () => { throw new Error('offline') }
+  assert.equal(await sandbox.patchConfig('enabled', false), false)
+  assert.equal(calls.length, 2)
+  assert.deepEqual([...new Set(namespaces)], ['dsh-pet-remielle'])
+  assert.deepEqual(writes, [])
+})
+
+test('外部更改先到同步字段时，立即重置布局也要等表单修订号跟上', async () => {
+  const state = { status: 'ready', writable: true, value: { bubbleMaxWidth: 440 }, revision: 4 }
+  const read = Promise.withResolvers()
+  const revisions = []
+  const form = {
+    getSnapshot: () => state,
+    async mutate() { revisions.push(state.revision); return true },
+  }
+  const configForms = {
+    get: () => form,
+    describe: () => ({ ensure({ refresh }) { assert.equal(refresh, true); return read.promise } }),
+  }
+  const { sandbox, writes } = load({ services: { configForms } })
+  sandbox.syncedSettings = { bubbleMaxWidth: { get: () => 370 } }
+  const saving = sandbox.patchConfigFields(bubbleTitle.layoutDefaults)
+  assert.deepEqual(revisions, [])
+  state.revision = 5
+  state.value.bubbleMaxWidth = 370
+  read.resolve()
+  assert.equal(await saving, true)
+  assert.deepEqual(revisions, [5])
+  assert.deepEqual(writes, [])
+})
+
+test('0.3 先收到同步字段时等修订号；通知缺失、超时、撤权或取消后不补写', async context => {
+  const clock = context.mock.timers
+  clock.enable({ apis: ['setTimeout'] })
+  for (const mode of ['ready', 'timeout', 'denied', 'aborted']) {
+    const state = { status: 'ready', writable: true, value: { mirror: false }, revision: 4 }
+    const changes = new Set()
+    const sent = []
+    const form = {
+      getSnapshot: () => state,
+      subscribe(fn) { changes.add(fn); return () => changes.delete(fn) },
+      async set() { sent.push(state.revision); return true },
+    }
+    const configForms = { get: () => form, describe: () => ({ async ensure() {} }) }
+    const { sandbox, writes } = load({ services: { configForms } })
+    const controller = new AbortController()
+    sandbox.pluginCtx.fiber = { signal: controller.signal }
+    sandbox.syncedSettings = { mirror: { get: () => true } }
+    const result = sandbox.patchConfig('mirror', false)
+    await setImmediate()
+    assert.equal(changes.size, 1)
+    assert.deepEqual(sent, [])
+    if (mode === 'aborted') controller.abort()
+    if (mode === 'timeout') clock.tick(4001)
+    Object.assign(state, { revision: 5, writable: mode !== 'denied', value: { mirror: true } })
+    for (const notify of changes) notify()
+    assert.equal(await result, mode === 'ready')
+    assert.deepEqual(sent, mode === 'ready' ? [5] : [])
+    assert.equal(changes.size, 0)
+    assert.deepEqual(writes, [])
+  }
+})
+
+test('表单先接受上次写入时，同步字段单独追上也能继续写入并释放订阅', async () => {
+  const formChanges = new Set(), fieldChanges = new Set()
+  const subscribe = listeners => fn => { listeners.add(fn); return () => listeners.delete(fn) }
+  const sent = []
+  const form = {
+    getSnapshot: () => ({ status: 'ready', writable: true, value: { scale: 1.5 } }),
+    subscribe: subscribe(formChanges),
+    async set(...args) { sent.push(args); return true },
+  }
+  const { sandbox } = load({ services: { configForms: { get: () => form } } })
+  let scale = 1
+  sandbox.syncedSettings = { scale: { get: () => scale, subscribe: subscribe(fieldChanges) } }
+  const saving = sandbox.patchConfig('mirror', true)
+  await setImmediate()
+  assert.deepEqual(sent, [])
+  assert.equal(formChanges.size, 1)
+  scale = 1.5
+  for (const notify of fieldChanges) notify()
+  assert.equal(await saving, true)
+  assert.deepEqual(sent, [['mirror', true]])
+  assert.equal(formChanges.size + fieldChanges.size, 0)
+})
+
+test('同步字段和表单交错更新不会回退其它字段', () => {
+  const state = { status: 'ready', writable: true, value: { scale: 1, mirror: false } }
+  let scale = 1, onScale, onForm, last
+  const form = { getSnapshot: () => state, subscribe(fn) { onForm = fn } }
+  const { sandbox } = load({ services: { configForms: { get: () => form } } })
+  sandbox.syncedSettings = { scale: { get: () => scale, subscribe(fn) { onScale = fn } }, mirror: { get: () => false } }
+  sandbox.watchSettings(next => { last = { ...next } })
+  scale = 1.5
+  onScale()
+  state.value = { scale: 1, mirror: true }
+  onForm()
+  assert.deepEqual(last, { scale: 1.5, mirror: true })
+  scale = 2
+  onScale()
+  assert.deepEqual(last, { scale: 2, mirror: true })
+})
+
+test('首次读取表单期间等待就绪，Fiber 取消后不会补写旧位置', async () => {
+  const state = { status: 'loading', writable: false }
+  const listeners = new Set()
+  const calls = []
+  const form = {
+    getSnapshot: () => state,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+    async mutate(ops) { calls.push(structuredClone(ops)); return true },
+  }
+  const { sandbox, writes } = load({ services: { configForms: { get: () => form } } })
+  const controller = new AbortController()
+  sandbox.pluginCtx.fiber = { signal: controller.signal }
+  const before = sandbox.patchConfigFields({ posX: 1, posY: 2 })
+  assert.equal(listeners.size, 1)
+  controller.abort()
+  assert.equal(await before, false)
+  assert.equal(listeners.size, 0)
+  sandbox.pluginCtx.fiber = {}
+  const after = sandbox.patchConfigFields({ posX: null, posY: null })
+  Object.assign(state, { status: 'ready', writable: true })
+  for (const fn of listeners) fn()
+  assert.equal(await after, true)
+  assert.equal(listeners.size, 0)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0].value, null)
+  assert.deepEqual(writes, [])
+})
+
+test('官方 Switch 和 Modal 支持可访问名称，精简宿主仍可打开与关闭说明', () => {
+  const primitives = { Switch: () => {}, Button: () => {}, Modal: () => {} }
+  const modern = load({ primitives }).sandbox
+  assert.equal(modern.Switch({ checked: true, label: '镜像' }).type, primitives.Switch)
+  const close = () => {}
+  const dialog = modern.TokenHelp({ close })
+  assert.equal(dialog.type, primitives.Modal)
+  assert.equal(dialog.props.footer.type, primitives.Button)
+  assert.equal(dialog.props.onClose, close)
+  const legacy = load().sandbox
+  assert.equal(legacy.Switch({ label: '镜像' }).props['aria-label'], '镜像')
+  assert.equal(legacy.TokenHelp({ close }).props.onClick, close)
+})
+
 test('宠物卡片可以双击改名，缺图宠物有提示且不能切为当前', async () => {
   const pets = [
     { id: 'remielle', name: '当前', enabled: true, available: true, complete: true },
@@ -132,6 +374,62 @@ test('宠物卡片可以双击改名，缺图宠物有提示且不能切为当�
   render().find(({ type }) => type === 'input').props.onChange({ target: { value: ' 新名字 ' } })
   button(render(), '保存').onClick()
   assert.deepEqual(writes, [['PATCH', root + 'pets/remielle', { name: '新名字' }]])
+})
+
+test('官方分段标签关联五个面板，新增和改名复用官方输入框', async () => {
+  const primitives = { SegmentedTabs() {}, SettingsValueField() {}, Input() {} }
+  const pet = { id: 'remielle', name: '当前', enabled: true, available: true, complete: true }
+  const { open, component } = load({ primitives, pets: { activePetId: pet.id, pets: [pet] } })
+  const tree = await open('宠物')
+  const tabs = tree.find(n => n.type === primitives.SegmentedTabs).props
+  assert.equal(tabs.items.length, 5)
+  assert.equal(tabs.value, 'pets')
+  for (const item of tabs.items) {
+    const panel = tree.find(n => n.props.role === 'tabpanel' && n.props.id === item.panelId)
+    assert.equal(panel.props['aria-labelledby'], item.id)
+    assert.equal(panel.props.hidden, item.value !== tabs.value)
+  }
+  const add = tree.find(n => n.type.name === 'AddPetForm')
+  const render = component(add.type, add.props)
+  const fields = () => render().filter(n => n.type === primitives.SettingsValueField)
+  assert.deepEqual(fields().map(n => n.props.label), ['ID', '名称'])
+  fields()[0].props.onEdit('-bad')
+  assert.equal(fields()[0].props.invalid, true)
+  const rename = tree.find(n => n.type.name === 'RenameButton')
+  const edit = component(rename.type, rename.props)
+  edit()[0].props.onDoubleClick()
+  assert.equal(edit().find(n => n.type === primitives.Input).props.value, pet.name)
+})
+
+test('官方密钥字段只编辑草稿，保存走凭据中心，设置拒写用官方提示', async () => {
+  const primitives = { SegmentedTabs() {}, SettingsSecretField() {}, Tooltip() {}, Toast() {} }
+  const value = { usageMode: 'token', showBubbleUsage: true, enabled: true }
+  const form = { getSnapshot: () => ({ value, writable: true, status: 'ready' }), set: async () => false }
+  const saved = []
+  const credentials = {
+    describe: async () => ({ ok: true, value: { configured: true, writable: true } }),
+    async set(...args) { saved.push(args); return { ok: true } },
+  }
+  const services = { configForms: { get: () => form }, 'remote:credentials': credentials }
+  const { open, render, writes } = load({ primitives, services })
+  const tree = await open('行为')
+  assert.ok(tree.find(n => n.type === primitives.Tooltip).props.label.includes('如何获取'))
+  const secret = () => render().find(n => n.type === primitives.SettingsSecretField).props
+  assert.equal(secret().text, '')
+  assert.equal(secret().configured, true)
+  secret().onEdit('draft')
+  assert.deepEqual(saved, [])
+  button(render(), '保存').onClick()
+  await setImmediate()
+  assert.deepEqual(saved, [['DEEPSEEK_PLATFORM_TOKEN', 'draft']])
+  assert.equal(secret().text, '')
+  render().find(n => n.props.label === '启用桌宠' && n.type.name === 'Switch').props.onChange(false)
+  await setImmediate()
+  const notice = render().find(n => n.type === primitives.Toast)
+  assert.match(notice.props.text, /未保存/)
+  notice.props.onDone()
+  assert.ok(!render().some(n => n.type === primitives.Toast))
+  assert.deepEqual(writes, [])
 })
 
 test('凭据中心优先使用冒号服务，保留点号服务和父服务属性回退', () => {
@@ -185,6 +483,34 @@ test('桌面运行期间锁住两个清理入口，停止后只允许清理存�
     const tree = await open('桌面悬浮')
     const actions = tree.filter(({ type, children }) => type === 'button' && children[0] === '清除')
     assert.deepEqual(actions.map(({ props }) => props.disabled), disabled)
+  }
+})
+
+test('锁定位置的标签只包含开关，重置按钮独立于标签', async () => {
+  const { open, sandbox } = load()
+  const tree = await open('行为')
+  const field = tree.find(n => n.type === sandbox.Field && n.props.label === '锁定位置')
+  const row = sandbox.Field({ ...field.props, children: field.children[0] })
+  assert.equal(row.type, 'div')
+  assert.equal(row.children[0].type, 'label')
+  assert.equal(row.children[0].children[1].type, sandbox.Switch)
+  assert.equal(row.children[1].children[0], '重置位置')
+})
+
+test('滑块在拖动结束、按键释放、失焦和正常关闭时只写一次，插件卸载不补写', async context => {
+  const clock = context.mock.timers
+  clock.enable({ apis: ['setTimeout'] })
+  for (const event of ['onPointerUp', 'onKeyUp', 'onBlur', 'close', 'unload']) {
+    const { open, sandbox, close, writes } = load()
+    const tree = await open('外观')
+    const slider = tree.find(n => n.props['aria-label'] === '最大宽度').props
+    slider.onChange({ target: { value: '370' } })
+    if (event === 'unload') sandbox.pluginGoneDone = true
+    slider[event]?.()
+    close()
+    clock.tick(300)
+    await setImmediate()
+    assert.deepEqual(writes.map(entry => entry[2]), event === 'unload' ? [] : [{ bubbleMaxWidth: 370 }])
   }
 })
 
