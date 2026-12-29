@@ -555,11 +555,11 @@
     return sep
   }
   // 写回宿主 config 的统一入口：菜单里所有可调项都走这里，不各写一份 fetch。
-  function patchConfig(body, signal) {
+  function patchConfig(body, signal, visualEdit) {
     return fetch('/plugins/dsh-pet-remielle/config', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(visualEdit ? { ...body, visualEdit } : body),
       signal: signal,
     }).catch(function () {})
   }

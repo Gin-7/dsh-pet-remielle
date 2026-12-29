@@ -6,6 +6,8 @@ import { Script } from 'node:vm'
 import markdown from '../src/markdown.cjs'
 import bubbleTitle from '../src/bubble-title.cjs'
 import visualSync from '../src/visual-sync.cjs'
+import { CONFIG_ENDPOINT, STATE_ENDPOINT, VISUAL_ORDER_ENDPOINT } from '../src/index.js'
+import { invoke, startHost } from './helpers/host.mjs'
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const client = new Script(readFileSync(new URL('../src/client.core.js', import.meta.url), 'utf8'), { filename: 'client.core.js' })
@@ -561,6 +563,108 @@ test('面板和滚轮合并排队，双项拒写后回退并提示，滞后表�
   notify()
   assert.equal(scale().value, 0.8)
   assert.equal(opacity().value, 0.9)
+})
+
+test('桌面和面板交替保存只写有效字段，修订冲突和同值写入都不回跳', async context => {
+  const config = { scale: 1, opacity: 1 }
+  const { routes, settings } = startHost(context, {}, config)
+  let now = performance.now()
+  context.mock.method(performance, 'now', () => ++now)
+  const submit = async (url, method, body) => {
+    const res = await invoke(routes.get(url), method, body)
+    return { ok: res.status === 200, json: async () => res.body }
+  }
+  const desktop = visualSync.create({
+    save: (patch, _, visualEdit) => submit(CONFIG_ENDPOINT, 'PATCH', { ...patch, visualEdit }),
+  })
+  const state = { status: 'ready', writable: true, revision: 1, value: config }
+  const calls = []
+  let hold = Promise.withResolvers()
+  const form = {
+    getSnapshot: () => state,
+    async mutate(ops, revision) {
+      const patch = Object.fromEntries(ops.map(op => [op.path[0], op.value]))
+      calls.push([revision, patch])
+      await hold.promise
+      if (revision !== state.revision) return false
+      settings.update('dsh-pet-remielle', patch)
+      state.revision++
+      return true
+    },
+  }
+  const { sandbox } = load({ services: { configForms: { get: () => form } } })
+  const requests = []
+  sandbox.fetch = (url, { method, body }) => {
+    requests.push(url)
+    return submit(url, method, JSON.parse(body))
+  }
+  const panel = sandbox.activePet.visual
+  const initial = (await invoke(routes.get(STATE_ENDPOINT))).body
+  // 只启动两端的同步逻辑，不在测试中拉起本机悬浮窗。
+  for (const client of [panel, desktop]) client.receive({ ...initial, desktopMode: true })
+  desktop.wheel(-120)
+  panel.edit('scale', 1.25)
+  const saving = panel.flush()
+  await setImmediate()
+  desktop.edit('opacity', 0.6)
+  const pending = desktop.flush()
+  await setImmediate()
+  // 旧缩放被剔除，但透明度已生效。面板落盘前不能闪回原始大小。
+  assert.deepEqual(config, { scale: 1, opacity: 0.6 })
+  assert.equal(desktop.getSnapshot().scale, 1.05)
+  state.revision++
+  hold.resolve()
+  await Promise.all([saving, pending])
+  assert.deepEqual(calls, [[1, { scale: 1.25 }], [2, { scale: 1.25 }]])
+  assert.deepEqual(desktop.getSnapshot(), { scale: 1.25, opacity: 0.6 })
+
+  // 面板已获准写入时，桌面滚轮往返到原值。这次同值写入本身不会推进 DSH 修订。
+  hold = Promise.withResolvers()
+  panel.edit('scale', 0.95)
+  const earlier = panel.flush()
+  await setImmediate()
+  desktop.wheel(-120)
+  desktop.wheel(120)
+  const later = desktop.flush()
+  await setImmediate()
+  hold.resolve()
+  await Promise.all([earlier, later])
+  assert.deepEqual(config, { scale: 1.25, opacity: 0.6 })
+  panel.receive({ ...(await invoke(routes.get(STATE_ENDPOINT))).body, desktopMode: true })
+  assert.deepEqual(panel.getSnapshot(), config)
+  assert.deepEqual(desktop.getSnapshot(), config)
+
+  // 表单拒写但修订未变化，不能重试或转走配置接口。
+  let denied = 0
+  form.mutate = () => { denied++; return false }
+  panel.edit('opacity', 0.9)
+  await panel.flush()
+  assert.equal(denied, 1)
+  assert.ok(requests.every(url => url === VISUAL_ORDER_ENDPOINT))
+  assert.equal(panel.getSnapshot().opacity, 0.6)
+})
+
+test('外观排序拒绝旧宿主、其他字段和异常时间，断线的表单不会永久阻塞桌面', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const config = { scale: 1 }
+  const { routes } = startHost(context, {}, config)
+  const { bootId } = (await invoke(routes.get(STATE_ENDPOINT))).body
+  const order = routes.get(VISUAL_ORDER_ENDPOINT)
+  const edit = { bootId, stamps: { scale: 1 } }
+  for (const bad of [
+    { ...edit, bootId: 'old' },
+    { bootId, stamps: { mirror: 1 } },
+    { bootId, stamps: { scale: Number.MAX_SAFE_INTEGER } },
+  ]) {
+    assert.equal((await invoke(order, 'POST', bad)).status, 400)
+  }
+  assert.equal((await invoke(order, 'POST', edit)).status, 200)
+  const pending = invoke(routes.get(CONFIG_ENDPOINT), 'PATCH', { scale: 1.5, visualEdit: { bootId, stamps: { scale: 2 } } })
+  await setImmediate()
+  assert.equal(config.scale, 1)
+  context.mock.timers.tick(30000)
+  assert.equal((await pending).status, 200)
+  assert.deepEqual(config, { scale: 1.5 })
 })
 
 test('设置面板撤销写入权限后不补写尚未发出的外观值', async context => {

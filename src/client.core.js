@@ -19,6 +19,7 @@
  */
 
 var CONFIG_ENDPOINT = '/plugins/dsh-pet-remielle/config'
+var VISUAL_ORDER_ENDPOINT = '/plugins/dsh-pet-remielle/visual-order'
 var STATE_ENDPOINT = '/plugins/dsh-pet-remielle/state'
 var COMPLETION_ACK_ENDPOINT = '/plugins/dsh-pet-remielle/completion/ack'
 var SESSION_CURRENT_ENDPOINT = '/plugins/dsh-pet-remielle/session/current'
@@ -707,8 +708,8 @@ function waitForForm(form, mirror, signal) {
   })
 }
 
-// 官方表单返回布尔值，HTTP 保留原响应，让外观同步读取写后版本。
-async function saveConfig(patch, requestSignal) {
+// 非外观配置沿用表单布尔值。跨端保存与 HTTP 写入均返回宿主实际外观和版本。
+async function saveConfig(patch, requestSignal, visualEdit) {
   var fields = Object.keys(patch)
   if (!fields.length || fields.includes('platformToken')) return false
   var ctx = pluginCtx
@@ -726,15 +727,53 @@ async function saveConfig(patch, requestSignal) {
     if (initial.status === 'unavailable' || (initial.status === 'ready' && !initial.writable)) return false
     var mirror = clientService(ctx, 'configForms')?.describe?.()
     if (!(await waitForForm(form, mirror, signal))) return false
-    var snapshot = form.getSnapshot()
-    if (!isCurrent() || snapshot.status !== 'ready' || !snapshot.writable) return false
-    if (fields.length === 1) return form.set(fields[0], patch[fields[0]])
-    return form.mutate(fields.map(function (field) { return { op: 'set', path: [field], value: patch[field] } }))
+    function writable() {
+      const state = form.getSnapshot()
+      return isCurrent() && state.status === 'ready' && state.writable ? state : null
+    }
+    if (!writable()) return false
+    const operations = keys => keys.map(field => ({ op: 'set', path: [field], value: patch[field] }))
+    if (!visualEdit) {
+      if (fields.length === 1) return form.set(fields[0], patch[fields[0]])
+      return form.mutate(operations(fields))
+    }
+
+    function coordinate(settle) {
+      return fetch(VISUAL_ORDER_ENDPOINT, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...visualEdit, settle }),
+        signal: settle ? undefined : requestSignal, keepalive: settle,
+      })
+    }
+
+    const response = await coordinate(false)
+    if (!response.ok) return false
+    let receipt
+    try {
+      const { accepted } = await response.json()
+      const keys = fields.filter(field => accepted.includes(field))
+      // 另一字段也会推进 DSH 的整份配置修订。只用已放行的字段重试，
+      // 且必须看到修订前进、表单仍可写。拒写不走 HTTP 兜底。
+      if (keys.length) {
+        const ops = operations(keys)
+        let previous
+        for (;;) {
+          const current = writable()
+          if (!current || (previous != null && !(current.revision > previous))) return false
+          previous = current.revision
+          if (await form.mutate(ops, previous)) break
+          if (!Number.isSafeInteger(previous)) return false
+        }
+      }
+    } finally {
+      receipt = await coordinate(true)
+    }
+    return receipt.ok ? receipt : null
   }
   return fetch(CONFIG_ENDPOINT, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
+    body: JSON.stringify(visualEdit ? { ...patch, visualEdit } : patch),
     signal: requestSignal,
   })
 }

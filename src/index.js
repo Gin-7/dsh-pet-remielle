@@ -62,6 +62,7 @@ const { version: PET_VERSION } = createRequire(import.meta.url)('../package.json
 export const name = 'dsh-pet-remielle'
 export const inject = ['sessions']
 export const CONFIG_ENDPOINT = '/plugins/dsh-pet-remielle/config'
+export const VISUAL_ORDER_ENDPOINT = '/plugins/dsh-pet-remielle/visual-order'
 export const STATE_ENDPOINT = '/plugins/dsh-pet-remielle/state'
 export const STREAM_ENDPOINT = '/plugins/dsh-pet-remielle/stream'
 export const COMPLETION_ACK_ENDPOINT = '/plugins/dsh-pet-remielle/completion/ack'
@@ -313,7 +314,63 @@ function createVisualRevision() {
   }
 }
 
-export function createConfigHandler(settings, { bootId, getVisualRevision = createVisualRevision() } = {}) {
+// 同一字段按输入时间筛选，已开始的写入串行完成。DSH 写回原值时修订号
+// 不变，单凭修订号无法阻止较早放行的表单随后覆盖它。这里只保存本轮的次序。
+function createVisualOrder(bootId) {
+  const latest = { scale: null, opacity: null }
+
+  function entries(edit) {
+    const fields = Object.entries(edit?.stamps ?? {})
+    const limit = (Date.now() + 1000) * 1000
+    if (!bootId || edit?.bootId !== bootId || !fields.length || fields.some(([field, stamp]) =>
+      !Object.hasOwn(latest, field) || !Number.isSafeInteger(stamp) || stamp <= 0 || stamp > limit)) {
+      throw new Error('invalid visual edit')
+    }
+    return fields
+  }
+
+  async function claim(edit, source) {
+    const fields = entries(edit)
+    // 一次取得本批要写的全部字段，避免两端各占一个字段互等。
+    // 晚到的旧字段直接跳过，同批另一个字段仍能独立保存。
+    for (;;) {
+      const busy = fields.find(([key, stamp]) => latest[key]?.pending && stamp >= latest[key].stamp)
+      if (!busy) break
+      await latest[busy[0]].pending
+    }
+    const accepted = []
+    for (const [field, stamp] of fields) {
+      if (latest[field]?.stamp >= stamp) continue
+      const { promise, resolve } = Promise.withResolvers()
+      const item = { stamp, source, pending: promise, release }
+      latest[field] = item
+      // 正常完成立即释放。表单页面意外关闭时，最多等待一个写入超时。
+      const timer = setTimeout(release, 30000)
+      timer.unref?.()
+      function release() {
+        clearTimeout(timer)
+        item.pending = null
+        resolve()
+      }
+      accepted.push(field)
+    }
+    return accepted
+  }
+
+  async function settle(edit, source) {
+    const fields = entries(edit)
+    for (const [field, stamp] of fields) {
+      const item = latest[field]
+      if (item?.stamp === stamp && item.source === source) item.release()
+    }
+    // 被跳过的旧输入也要拿到新值，不能用另一端保存前的快照结束预览。
+    await Promise.all(fields.map(([field]) => latest[field]?.pending))
+  }
+
+  return { claim, settle }
+}
+
+export function createConfigHandler(settings, { bootId, getVisualRevision = createVisualRevision(), order = createVisualOrder(bootId) } = {}) {
   const allowed = new Set(CONFIG_PATCH_FIELDS)
   return async (req, res) => {
     if (!localOnly(req, res)) return
@@ -326,14 +383,25 @@ export function createConfigHandler(settings, { bootId, getVisualRevision = crea
       return
     }
     try {
-      const value = await readJsonBody(req)
+      const { visualEdit, ...value } = await readJsonBody(req)
+      if (visualEdit !== undefined) {
+        const fields = Object.keys(value)
+        if (!fields.length || fields.length !== Object.keys(visualEdit?.stamps ?? {}).length
+          || fields.some(key => !Object.hasOwn(visualEdit.stamps, key))) throw new Error('visual edit fields do not match')
+        const accepted = await order.claim(visualEdit, 'patch')
+        for (const key of fields) if (!accepted.includes(key)) delete value[key]
+      }
       if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error('patch contains an unknown setting')
       if (isDesktopRequest(req) && Object.hasOwn(value, 'platformToken')) {
         throw new Error('desktop channel cannot edit credentials')
       }
-      await settings.update(value)
+      try {
+        if (Object.keys(value).length) await settings.update(value)
+      } finally {
+        if (visualEdit) await order.settle(visualEdit, 'patch')
+      }
       const config = clientConfig(settings.get())
-      if (Object.hasOwn(value, 'scale') || Object.hasOwn(value, 'opacity')) {
+      if (visualEdit || Object.hasOwn(value, 'scale') || Object.hasOwn(value, 'opacity')) {
         config.bootId = bootId
         config.visualRevision = getVisualRevision(config)
       }
@@ -1571,6 +1639,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     return [...byId.values()]
   }
   const getVisualRevision = createVisualRevision()
+  const order = createVisualOrder(bootId)
   const serveState = createStateSnapshot({
     getLatest: () => withPause(latest),
     getPulse: () => pulse,
@@ -2264,8 +2333,28 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         }
       }
       httpCtx.effect(
-        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings, { bootId, getVisualRevision }) }),
+        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings, { bootId, getVisualRevision, order }) }),
         'dsh-pet-remielle: local settings endpoint',
+      )
+      // 表单仍由 DSH 按配置修订号保存。这里仅比较输入顺序，不接收配置值。
+      httpCtx.effect(
+        () => registerRoute({ kind: 'exact', path: VISUAL_ORDER_ENDPOINT, handler: async (req, res) => {
+          if (!localOnly(req, res)) return
+          if (req.method !== 'POST') return jsonResponse(res, 405, { error: 'method not allowed' })
+          try {
+            const edit = await readJsonBody(req)
+            if (!edit.settle) return jsonResponse(res, 200, { accepted: await order.claim(edit, 'form') })
+            await order.settle(edit, 'form')
+            const config = settings.get()
+            jsonResponse(res, 200, {
+              bootId, visualRevision: getVisualRevision(config),
+              scale: config.scale, opacity: config.opacity,
+            })
+          } catch {
+            jsonResponse(res, 400, { error: 'invalid visual edit' })
+          }
+        } }),
+        'dsh-pet-remielle: visual input order',
       )
       httpCtx.effect(
         () => registerRoute({ kind: 'exact', path: STATE_ENDPOINT, handler: async (req, res) => {
