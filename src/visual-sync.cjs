@@ -24,9 +24,8 @@
     let awaitingRead        // 保存后尚需读取核实的字段
     let active              // 正在写入的批次
     let pending = {}        // 下一批，每个字段只留最后一次输入
-    let desktopMode = false
+    let desktopMode
     let stamps = {}         // 与 pending 一一对应的输入时间
-    let lastStamp = 0
     let debounce, disposed = false
 
     function getSnapshot(fallback = {}) {
@@ -41,12 +40,8 @@
     function edit(field, value, delay = 200) {
       if (disposed) return
       pending[field] = value
-      // 同机两个进程使用相同时间原点的微秒数。必须在输入时记录，
-      // 不能在防抖结束或上一笔保存返回时才给旧值打上新的时间。
-      const timer = clock.performance
-      const now = timer?.timeOrigin ? timer.timeOrigin + timer.now() : Date.now()
-      lastStamp = Math.max(lastStamp + 1, Math.round(now * 1000))
-      stamps[field] = lastStamp
+      // 两端共用系统时钟，记录输入时刻，避免把防抖和排队时间计入顺序。
+      stamps[field] = Date.now()
       clock.clearTimeout(debounce)
       debounce = clock.setTimeout(flush, delay)
       notify('preview')
@@ -73,7 +68,7 @@
       clock.clearTimeout(active?.timer)
       active?.controller?.abort()
       debounce = active = awaitingRead = undefined
-      desktopMode = false
+      desktopMode = undefined
       pending = {}
       stamps = {}
     }
@@ -89,32 +84,39 @@
       return (snapshot, superseded) => receive(snapshot, batch, superseded)
     }
 
+    function ready() {
+      return hasVisual(host) && (!desktopMode || !!host.bootId)
+    }
+
     function receive(snapshot, batch, superseded = false) {
       if (disposed || !hasVisual(snapshot) || snapshot.kind) return
       // 旧请求只合并同代带版本的外观。已经见过版本的客户端也不能被无版本的响应覆盖。
       const sameHost = snapshot.bootId === host.bootId
       if (!sameHost && (superseded || !snapshot.bootId)) return
       if ((superseded || (sameHost && host.visualRevision != null)) && !Number.isSafeInteger(snapshot.visualRevision)) return
+      const wasReady = ready()
       const previous = host
       const restarted = !sameHost && host.bootId
       if (restarted) reset()
       updateHost(snapshot)
       // 切换桌面模式不一定改变外观版本。
       if (!superseded && snapshot.desktopMode != null) desktopMode = snapshot.desktopMode
-      const confirmed = batch && awaitingRead === batch
+      const confirmed = batch && awaitingRead === batch && !snapshot.visualPending
       if (confirmed) awaitingRead = undefined
       if (confirmed || restarted || host.scale !== previous.scale || host.opacity !== previous.opacity) {
         notify(superseded ? 'refresh' : 'snapshot')
       }
+      if (!wasReady && ready() && debounce === undefined) void flush()
     }
 
     async function flush() {
       clock.clearTimeout(debounce)
       debounce = undefined
-      if (disposed || active || !Object.keys(pending).length) return
+      // 表单可能先于首份宿主状态可用。保留预览，等确定模式和宿主实例再保存。
+      if (disposed || active || !Object.keys(pending).length || !ready()) return
       const controller = typeof AbortController === 'function' ? new AbortController() : null
       const job = active = { patch: pending, controller }
-      const visualEdit = desktopMode && host.bootId ? { bootId: host.bootId, stamps } : undefined
+      const visualEdit = desktopMode ? { bootId: host.bootId, stamps } : undefined
       pending = {}
       stamps = {}
       job.timer = clock.setTimeout(() => {
@@ -160,6 +162,7 @@
 
     return {
       edit, wheel, flush, cancelPending, getSnapshot, receive, beginRead, dispose,
+      get desktopMode() { return desktopMode },
       subscribe(listener) {
         listeners.add(listener)
         return () => listeners.delete(listener)

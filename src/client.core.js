@@ -19,7 +19,6 @@
  */
 
 var CONFIG_ENDPOINT = '/plugins/dsh-pet-remielle/config'
-var VISUAL_ORDER_ENDPOINT = '/plugins/dsh-pet-remielle/visual-order'
 var STATE_ENDPOINT = '/plugins/dsh-pet-remielle/state'
 var COMPLETION_ACK_ENDPOINT = '/plugins/dsh-pet-remielle/completion/ack'
 var SESSION_CURRENT_ENDPOINT = '/plugins/dsh-pet-remielle/session/current'
@@ -708,7 +707,7 @@ function waitForForm(form, mirror, signal) {
   })
 }
 
-// 非外观配置沿用表单布尔值。跨端保存与 HTTP 写入均返回宿主实际外观和版本。
+// 表单保存返回布尔值，配置接口返回宿主实际外观和版本。
 async function saveConfig(patch, requestSignal, visualEdit) {
   var fields = Object.keys(patch)
   if (!fields.length || fields.includes('platformToken')) return false
@@ -725,50 +724,19 @@ async function saveConfig(patch, requestSignal, visualEdit) {
     var signal = ctx.fiber?.signal ?? requestSignal
     var initial = form.getSnapshot()
     if (initial.status === 'unavailable' || (initial.status === 'ready' && !initial.writable)) return false
-    var mirror = clientService(ctx, 'configForms')?.describe?.()
-    if (!(await waitForForm(form, mirror, signal))) return false
-    function writable() {
-      const state = form.getSnapshot()
-      return isCurrent() && state.status === 'ready' && state.writable ? state : null
+    // 桌面模式下普通开关也与 Electron 共用宿主的按字段写入，避免镜像等设置
+    // 和缩放争用整份表单修订号。仍检查表单权限，纯网页模式继续使用表单保存。
+    const viaHost = visualEdit || (owner?.visual?.desktopMode ?? initial.value?.desktopMode)
+    if (!viaHost || initial.status === 'loading') {
+      const mirror = clientService(ctx, 'configForms')?.describe?.()
+      if (!(await waitForForm(form, mirror, signal))) return false
     }
-    if (!writable()) return false
-    const operations = keys => keys.map(field => ({ op: 'set', path: [field], value: patch[field] }))
-    if (!visualEdit) {
+    const snapshot = form.getSnapshot()
+    if (!isCurrent() || snapshot.status !== 'ready' || !snapshot.writable) return false
+    if (!viaHost) {
       if (fields.length === 1) return form.set(fields[0], patch[fields[0]])
-      return form.mutate(operations(fields))
+      return form.mutate(fields.map(field => ({ op: 'set', path: [field], value: patch[field] })))
     }
-
-    function coordinate(settle) {
-      return fetch(VISUAL_ORDER_ENDPOINT, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ ...visualEdit, settle }),
-        signal: settle ? undefined : requestSignal, keepalive: settle,
-      })
-    }
-
-    const response = await coordinate(false)
-    if (!response.ok) return false
-    let receipt
-    try {
-      const { accepted } = await response.json()
-      const keys = fields.filter(field => accepted.includes(field))
-      // 另一字段也会推进 DSH 的整份配置修订。只用已放行的字段重试，
-      // 且必须看到修订前进、表单仍可写。拒写不走 HTTP 兜底。
-      if (keys.length) {
-        const ops = operations(keys)
-        let previous
-        for (;;) {
-          const current = writable()
-          if (!current || (previous != null && !(current.revision > previous))) return false
-          previous = current.revision
-          if (await form.mutate(ops, previous)) break
-          if (!Number.isSafeInteger(previous)) return false
-        }
-      }
-    } finally {
-      receipt = await coordinate(true)
-    }
-    return receipt.ok ? receipt : null
   }
   return fetch(CONFIG_ENDPOINT, {
     method: 'PATCH',

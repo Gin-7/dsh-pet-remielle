@@ -8,6 +8,7 @@ test('表单两项只合读一次，断线、写前轮询和同值推送都不�
   context.mock.timers.enable({ apis: ['setTimeout'] })
   let reads = 0
   const sync = visualSync.create({ save: () => true, refresh() { reads++ } })
+  sync.receive(snapshot(1, 1))
   const early = sync.beginRead()
   sync.edit('scale', 1.25)
   sync.edit('opacity', 0.6)
@@ -38,10 +39,13 @@ test('保存超时只核实一次，迟到回执和卸载后的结果不影响�
     },
     refresh() { reads++ },
   })
+  sync.receive(snapshot(0, 1))
   sync.edit('opacity', 0.5)
   const first = sync.flush()
   clock.tick(30000)
   assert.ok(writes[0].signal.aborted)
+  assert.equal(sync.getSnapshot().opacity, 0.5)
+  sync.beginRead()({ ...snapshot(0, 1), visualPending: true })
   assert.equal(sync.getSnapshot().opacity, 0.5)
   sync.beginRead()(snapshot(1, 1, 0.7))
   assert.equal(sync.getSnapshot().opacity, 0.7)
