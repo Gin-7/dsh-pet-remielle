@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import markdown from '../src/markdown.cjs'
 import bubbleTitle from '../src/bubble-title.cjs'
+import visualSync from '../src/visual-sync.cjs'
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const client = new Script(readFileSync(new URL('../src/client.core.js', import.meta.url), 'utf8'), { filename: 'client.core.js' })
@@ -71,6 +72,7 @@ function load({ bundle = manifest.name, services = {}, primitives, ...responses 
   }
   client.runInNewContext(sandbox)
   sandbox.pluginCtx = { get: (name) => services[name] }
+  sandbox.activePet = { visual: visualSync.create({ save: sandbox.saveConfig, refresh() {} }) }
   function component(type, props) {
     const slots = []
     return () => {
@@ -497,20 +499,106 @@ test('锁定位置的标签只包含开关，重置按钮独立于标签', async
   assert.equal(row.children[1].children[0], '重置位置')
 })
 
-test('滑块在拖动结束、按键释放、失焦和正常关闭时只写一次，插件卸载不补写', async context => {
+function appearanceSlider(render, label) {
+  const field = render().find(node => node.type.name === 'Field' && node.props.label === label)
+  return field.children[0].props
+}
+
+async function openAppearance(context) {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests = []
+  let notify
+  const state = { status: 'ready', writable: true, value: { scale: 1, opacity: 1 } }
+  const form = {
+    subscribe(listener) { notify = listener },
+    getSnapshot: () => state,
+    set(key, value) { return this.mutate([{ path: [key], value }]) },
+    mutate(ops) {
+      const request = Promise.withResolvers()
+      requests.push({ patch: Object.fromEntries(ops.map(op => [op.path[0], op.value])), ...request })
+      return request.promise
+    },
+  }
+  const { sandbox, open, render, close, writes } = load({ services: { configForms: { get: () => form } } })
+  await open('外观')
+  context.after(close)
+  return {
+    render, state, notify, requests, writes, visual: sandbox.activePet.visual,
+    scale: () => appearanceSlider(render, '角色大小'), opacity: () => appearanceSlider(render, '透明度'),
+  }
+}
+
+test('面板和滚轮合并排队，双项拒写后回退并提示，滞后表单不能覆盖宿主状态', async context => {
+  const { visual, scale, opacity, state, notify, requests, render, writes } = await openAppearance(context)
+  visual.edit('scale', 0.55)
+  assert.equal(scale().value, 0.55)
+  context.mock.timers.tick(200)
+  await setImmediate()
+  scale().onChange({ target: { value: 0.9 } })
+  context.mock.timers.tick(250)
+  scale().onChange({ target: { value: 1.25 } })
+  opacity().onChange({ target: { value: 0.65 } })
+  opacity().onPointerUp()
+  opacity().onBlur()
+  state.value = { scale: 0.55, opacity: 0.8 }
+  notify()
+  assert.equal(scale().value, 1.25)
+  assert.equal(opacity().value, 0.65)
+  assert.equal(requests.length, 1)
+  requests[0].resolve(true)
+  await setImmediate()
+  assert.deepEqual(requests.map(r => r.patch), [{ scale: 0.55 }, { scale: 1.25, opacity: 0.65 }])
+  requests[1].resolve(false)
+  await setImmediate()
+  assert.equal(scale().value, 0.55)
+  assert.equal(opacity().value, 0.8)
+  assert.ok(render().some(n => n.props.role === 'alert'))
+  assert.deepEqual(writes, [])
+  const afterSave = visual.beginRead()
+  afterSave({ visualRevision: 2, scale: 0.55, opacity: 0.8 })
+  visual.receive({ visualRevision: 3, scale: 0.8, opacity: 0.9 })
+  state.value.mirror = true
+  notify()
+  assert.equal(scale().value, 0.8)
+  assert.equal(opacity().value, 0.9)
+})
+
+test('设置面板撤销写入权限后不补写尚未发出的外观值', async context => {
+  const { scale, state, notify, requests, writes } = await openAppearance(context)
+  scale().onChange({ target: { value: 1.65 } })
+  state.writable = false
+  notify()
+  assert.equal(scale().disabled, true)
+  state.writable = true
+  notify()
+  context.mock.timers.tick(250)
+  await setImmediate()
+  assert.equal(scale().value, 1)
+  assert.equal(requests.length, 0)
+  assert.deepEqual(writes, [])
+})
+
+test('拖动结束、按键释放、失焦或关闭时只写一次，外观两项合并，卸载不补写', async context => {
   const clock = context.mock.timers
   clock.enable({ apis: ['setTimeout'] })
   for (const event of ['onPointerUp', 'onKeyUp', 'onBlur', 'close', 'unload']) {
-    const { open, sandbox, close, writes } = load()
+    const { open, render, sandbox, close, writes } = load()
     const tree = await open('外观')
-    const slider = tree.find(n => n.props['aria-label'] === '最大宽度').props
-    slider.onChange({ target: { value: '370' } })
+    const width = tree.find(n => n.props['aria-label'] === '最大宽度').props
+    width.onChange({ target: { value: '370' } })
+    appearanceSlider(render, '角色大小').onChange({ target: { value: 1.35 } })
+    const opacity = appearanceSlider(render, '透明度')
+    opacity.onChange({ target: { value: 0.35 } })
     if (event === 'unload') sandbox.pluginGoneDone = true
-    slider[event]?.()
+    width[event]?.()
+    opacity[event]?.()
     close()
+    await setImmediate()
     clock.tick(300)
     await setImmediate()
-    assert.deepEqual(writes.map(entry => entry[2]), event === 'unload' ? [] : [{ bubbleMaxWidth: 370 }])
+    const patches = writes.map(entry => entry[2])
+    assert.deepEqual(patches.filter(p => 'bubbleMaxWidth' in p), event === 'unload' ? [] : [{ bubbleMaxWidth: 370 }])
+    assert.deepEqual(patches.filter(p => !('bubbleMaxWidth' in p)), event === 'unload' ? [] : [{ scale: 1.35, opacity: 0.35 }])
   }
 })
 

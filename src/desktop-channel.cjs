@@ -16,7 +16,7 @@ const CHANNEL_HEADER = 'x-remielle-window'
 const localRequests = new WeakSet()
 const readPaths = new Set([
   '/state', '/pet-view', '/balance', '/balance-widget.js',
-  '/session-order.js', '/pet-tip.js', '/gif-frame.js', '/bubble-title.js',
+  '/session-order.js', '/pet-tip.js', '/gif-frame.js', '/bubble-title.js', '/visual-sync.js',
 ])
 
 function desktopRequestAllowed(method, path, renderer = false) {

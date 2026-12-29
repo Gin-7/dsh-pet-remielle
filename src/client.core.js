@@ -707,32 +707,42 @@ function waitForForm(form, mirror, signal) {
   })
 }
 
-async function patchConfigFields(patch) {
+// 官方表单返回布尔值，HTTP 保留原响应，让外观同步读取写后版本。
+async function saveConfig(patch, requestSignal) {
   var fields = Object.keys(patch)
   if (!fields.length || fields.includes('platformToken')) return false
   var ctx = pluginCtx
-  if (!ctx || pluginGoneDone) return false
+  var owner = activePet
+  function isCurrent() {
+    return ctx && ctx === pluginCtx && !pluginGoneDone && !ctx.fiber?.signal?.aborted && !requestSignal?.aborted
+      && owner === activePet && owner?.generation === window.__rm2PetGeneration
+  }
+  if (!isCurrent()) return false
   var form = configForm()
+  if (form !== null) {
+    if (!form) return false
+    var signal = ctx.fiber?.signal ?? requestSignal
+    var initial = form.getSnapshot()
+    if (initial.status === 'unavailable' || (initial.status === 'ready' && !initial.writable)) return false
+    var mirror = clientService(ctx, 'configForms')?.describe?.()
+    if (!(await waitForForm(form, mirror, signal))) return false
+    var snapshot = form.getSnapshot()
+    if (!isCurrent() || snapshot.status !== 'ready' || !snapshot.writable) return false
+    if (fields.length === 1) return form.set(fields[0], patch[fields[0]])
+    return form.mutate(fields.map(function (field) { return { op: 'set', path: [field], value: patch[field] } }))
+  }
+  return fetch(CONFIG_ENDPOINT, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+    signal: requestSignal,
+  })
+}
+
+async function patchConfigFields(patch) {
   try {
-    if (form !== null) {
-      if (!form) return false
-      var signal = ctx?.fiber?.signal
-      if (signal?.aborted) return false
-      var initial = form.getSnapshot()
-      if (initial.status === 'unavailable' || (initial.status === 'ready' && !initial.writable)) return false
-      var mirror = clientService(ctx, 'configForms')?.describe?.()
-      if (!(await waitForForm(form, mirror, signal))) return false
-      var snapshot = form.getSnapshot()
-      if (signal?.aborted || ctx !== pluginCtx || pluginGoneDone || snapshot.status !== 'ready' || !snapshot.writable) return false
-      if (fields.length === 1) return await form.set(fields[0], patch[fields[0]])
-      return await form.mutate(fields.map(function (field) { return { op: 'set', path: [field], value: patch[field] } }))
-    }
-    var response = await fetch(CONFIG_ENDPOINT, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(patch),
-    })
-    return response.ok
+    var result = await saveConfig(patch)
+    return result === true || result?.ok === true
   } catch (e) { return false }
 }
 
@@ -1000,6 +1010,7 @@ function subscribeAccountRefresh(ctx) {
 }
 
 function PetsSection(props) {
+  if (!activePet) return null
   var embedded = props && props.embedded === true
   var sectionId = React.useId()
   var tabState = React.useState('appearance')
@@ -1022,6 +1033,8 @@ function PetsSection(props) {
   var acceptedSettings = React.useRef({})
   var drafts = React.useRef(new Map())
   var sliderTimers = React.useRef(new Map())
+  var visual = activePet.visual
+  var visualEdited = React.useRef(false)
   var helpState = React.useState(false)
   var tokenHelpOpen = helpState[0]
   var setTokenHelpOpen = helpState[1]
@@ -1206,7 +1219,7 @@ function PetsSection(props) {
   function renderSettings() {
     var next = Object.assign({}, acceptedSettings.current)
     for (var draft of drafts.current.values()) Object.assign(next, draft)
-    setConfig(next)
+    setConfig({ ...next, ...visual.getSnapshot(next) })
   }
   function cancelSlider(key) {
     clearTimeout(sliderTimers.current.get(key)?.timer)
@@ -1223,16 +1236,39 @@ function PetsSection(props) {
     function finish() { finishSlider(key) }
     return { onPointerUp: finish, onKeyUp: finish, onBlur: finish }
   }
+  function visualSlider(key) {
+    function finish() {
+      if (visualEdited.current) visual.flush()
+      visualEdited.current = false
+    }
+    function change(event) {
+      if (!config || !canEditPet()) return
+      visualEdited.current = true
+      visual.edit(key, Number(event.target.value), 250)
+    }
+    return { onChange: change, onPointerUp: finish, onKeyUp: finish, onBlur: finish }
+  }
   React.useEffect(function () {
     var owner = pluginCtx
+    var stopVisual = visual.subscribe(function (status) {
+      if (status === 'failed') configError[1]('设置未保存，请检查写入权限或连接。')
+      if (status === 'unknown') configError[1]('保存结果暂时未知，外观以宿主同步结果为准。')
+      if (status === 'preview') configError[1]('')
+      renderSettings()
+    })
     var stop = watchSettings(function (next, canWrite) {
-      if (!canWrite) for (var key of sliderTimers.current.keys()) cancelSlider(key)
+      if (!canWrite) {
+        for (var key of sliderTimers.current.keys()) cancelSlider(key)
+        if (!canEditPet()) visual.cancelPending()
+        visualEdited.current = false
+      }
       acceptedSettings.current = next
       writable[1](canWrite)
       renderSettings()
     })
     return function () {
       stop()
+      stopVisual()
       // Esc 关闭面板时控件可能收不到 blur。仅提交未发送的尾值，卸载插件时不补写。
       var tail = {}
       for (var key of sliderTimers.current.keys()) {
@@ -1240,11 +1276,14 @@ function PetsSection(props) {
         cancelSlider(key)
       }
       drafts.current.clear()
-      if (Object.keys(tail).length) Promise.resolve().then(function () {
-        if (owner === pluginCtx && !pluginGoneDone && !owner?.fiber?.signal?.aborted) void patchConfigFields(tail)
+      var flushVisual = visualEdited.current
+      if (flushVisual || Object.keys(tail).length) Promise.resolve().then(function () {
+        if (owner !== pluginCtx || pluginGoneDone || owner?.fiber?.signal?.aborted) return
+        if (flushVisual) visual.flush()
+        if (Object.keys(tail).length) void patchConfigFields(tail)
       })
     }
-  }, [])
+  }, [visual])
   function writeSettings(key, fields, debounce) {
     if (!config) return
     // 拖动过程中可能先恢复一个内容开关，再修改秒数。合并尚未发出的变更。
@@ -1333,7 +1372,7 @@ function PetsSection(props) {
   }
   var appearanceTab = React.createElement('div', null,
     React.createElement(Field, { label: '角色大小', hint: Math.round((v.scale ?? 1) * 100) + '%' },
-      React.createElement('input', { ...sliderEvents('scale'), type: 'range', className: 'rm2-pet-settings-slider', min: 0.5, max: 2, step: 0.05, value: v.scale ?? 1, disabled: !config, onChange: function (e) { writeSlider('scale', Number(e.target.value)) } }),
+      React.createElement('input', { ...visualSlider('scale'), type: 'range', className: 'rm2-pet-settings-slider', min: 0.5, max: 2, step: 0.05, value: v.scale ?? 1, disabled: !config }),
     ),
     React.createElement(Field, { label: '气泡随桌宠同步缩放', hint: v.bubbleScaleSync !== false ? '气泡大小 = 角色大小 × 相对比例' : '气泡使用固定大小，不随角色缩放' },
       React.createElement(Switch, { label: '气泡随桌宠同步缩放', checked: v.bubbleScaleSync !== false, disabled: !config, onChange: function (val) { write('bubbleScaleSync', val) } }),
@@ -1357,7 +1396,7 @@ function PetsSection(props) {
       React.createElement('button', { type: 'button', className: 'rm2-pet-btn', disabled: !config, onClick: resetBubbleLayout }, '恢复气泡宽高默认值'),
     ),
     React.createElement(Field, { label: '透明度', hint: Math.round((v.opacity ?? 1) * 100) + '%' },
-      React.createElement('input', { ...sliderEvents('opacity'), type: 'range', className: 'rm2-pet-settings-slider', min: 0.3, max: 1, step: 0.05, value: v.opacity ?? 1, disabled: !config, onChange: function (e) { writeSlider('opacity', Number(e.target.value)) } }),
+      React.createElement('input', { ...visualSlider('opacity'), type: 'range', className: 'rm2-pet-settings-slider', min: 0.3, max: 1, step: 0.05, value: v.opacity ?? 1, disabled: !config }),
     ),
     React.createElement(Field, { label: '角色左右镜像', hint: v.mirror === true ? '已镜像' : '正常方向' },
       React.createElement(Switch, { label: '角色左右镜像', checked: v.mirror === true, disabled: !config, onChange: function (val) { write('mirror', val) } }),
@@ -1813,7 +1852,7 @@ function TokenHelp({ close }) {
 // （切换模式后同页两只网页宠物，各自 SSE/计时器都活着）。挂载前先调上一实例的
 // 收尾钩子；跨 bundle 副本拿不到包内闭包，再由 sweepStaleInstances() 兜底清节点，
 // 旧实例下次轮询发现世代号过期后自拆（断 SSE、清监听）。
-var activePetTeardown = null
+var activePet = null
 
 function mountPet(ctx) {
   function optionalService(name) { return clientService(ctx, name) }
@@ -2117,8 +2156,9 @@ function mountPet(ctx) {
   var posAnchor = null // { sideX, gapX, sideY, gapY } | null（null = 用 CSS 默认落点）
   var lastPositionKey
   var positionWrite
+  var POSITION_HOLD_MS = 1500
   function petBoxSize() {
-    var fallback = Math.round(180 * ((lastSnapshot && lastSnapshot.scale) || 1))
+    var fallback = Math.round(180 * visual.getSnapshot().scale)
     return { w: root.offsetWidth || fallback, h: root.offsetHeight || fallback }
   }
   function viewportSize() {
@@ -2156,7 +2196,7 @@ function mountPet(ctx) {
     displayPosition(anchor)
     var saved = await patchConfigFields(patch)
     if (!disposed && positionWrite === write) {
-      if (saved) write.until = Date.now() + VISUAL_HOLD_MS
+      if (saved) write.until = Date.now() + POSITION_HOLD_MS
       else {
         positionWrite = null
         if (!petDragging) displayPosition(previous)
@@ -2229,58 +2269,13 @@ function mountPet(ctx) {
     img.style.transform = snapshot && snapshot.mirror === true ? 'scaleX(-1)' : ''
   }
 
-  // ---- 外观字段（scale/opacity）：本地预览 + 尾值合并写入 + 快照让位 ----
-  // 菜单滑块/滚轮原先每个 input/wheel 都发一次 PATCH。单次配置写入 160–500ms 且
-  // 服务端串行，一次拖满会排 5–8 秒；期间任何旧快照/轮询都会把乐观预览打回旧值，
-  // 随后又随排队写入逐级放大（「先到目标 → 回原大小 → 慢慢变大」）。现在：
-  //   ① 输入只改本地预览，200ms 尾值合并成一次写入；
-  //   ② 写入被快照确认前（或 1.5s 超时前），旧快照不得覆盖本地目标值。
-  var VISUAL_COMMIT_MS = 200
-  var VISUAL_HOLD_MS = 1500
-  var visualTimers = {}
-  var visualHold = {}
-
-  /** 快照值 vs 本地未确认值：确认前用本地，超时后交还快照。 */
-  function resolveVisual(field, serverValue) {
-    var hold = visualHold[field]
-    if (!hold) return serverValue
-    if (Date.now() > hold.until) { delete visualHold[field]; return serverValue }
-    return hold.value
-  }
-
-  /**
-   * 服务端快照到达时结算未确认值：一致（写入已生效）或超时就交还快照。
-   * 只在网络快照（SSE/轮询）里调用——本地预览/重绘也会走 applySnapshot，
-   * 若在那里结算，预览自己就会把 hold 清掉，随后旧快照立刻打回旧值。
-   */
-  function settleVisual(snapshot) {
-    for (var i = 0; i < 2; i++) {
-      var field = i === 0 ? 'scale' : 'opacity'
-      var hold = visualHold[field]
-      if (!hold) continue
-      var incoming = field === 'scale' ? (snapshot.scale ?? 1) : (snapshot.opacity ?? 1)
-      if (Date.now() > hold.until || Math.abs(Number(incoming) - hold.value) < 1e-6) delete visualHold[field]
-    }
-  }
-
-  /** 立即本地预览（改 lastSnapshot 并重绘一次），同时登记未确认值。 */
-  function previewVisual(field, value) {
-    visualHold[field] = { value: value, until: Date.now() + VISUAL_HOLD_MS }
-    if (!lastSnapshot) return
-    lastSnapshot = { ...lastSnapshot, [field]: value }
+  // 每代只建一条队列，设置面板、菜单和滚轮共用。
+  var visual = window.__rm2VisualSync.create({ save: saveConfig, refresh: poll })
+  visual.subscribe(function (status) {
+    if (disposed || !lastSnapshot || status === 'snapshot') return
     applyVisuals(lastSnapshot)
-    if (field === 'scale') fitBubble()
-  }
-
-  /** 连续输入只保留最后一次，200ms 后写入。 */
-  function commitVisual(field, value) {
-    var pending = visualTimers[field]
-    if (pending) window.clearTimeout(pending)
-    visualTimers[field] = window.setTimeout(function () {
-      delete visualTimers[field]
-      void patchConfig(field, value)
-    }, VISUAL_COMMIT_MS)
-  }
+    fitBubble()
+  })
 
   function fitBubble() {
     if (disposed || !lastSnapshot || hidden) return
@@ -2288,8 +2283,7 @@ function mountPet(ctx) {
     var card = container === bubble ? bubble : frontCard
     if (!card || container.style.display === 'none') return bubbleLayout.reset()
     var rect = dock.getBoundingClientRect()
-    var scale = resolveVisual('scale', lastSnapshot.scale ?? 1)
-    var zoom = __tip.bubbleZoomOf({ ...lastSnapshot, scale: scale })
+    var zoom = __tip.bubbleZoomOf({ ...lastSnapshot, scale: visual.getSnapshot().scale })
     bubbleLayout.fit(container, card, lastSnapshot, zoom,
       { left: 0, top: 0, width: rect.width, bottom: rect.height },
       { left: -rect.left, top: -rect.top, right: window.innerWidth - rect.left, bottom: window.innerHeight - rect.top })
@@ -2297,11 +2291,12 @@ function mountPet(ctx) {
   }
 
   function applyVisuals(snapshot) {
-    var scale = resolveVisual('scale', snapshot.scale ?? 1)
-    var opacity = resolveVisual('opacity', snapshot.opacity ?? 1)
+    var { scale, opacity } = visual.getSnapshot()
     img.style.width = Math.round(180 * scale) + 'px'
     applyMirror(snapshot)
     img.style.opacity = String(opacity)
+    menuSliders.scale?.(scale)
+    menuSliders.opacity?.(opacity)
     lockedNow = snapshot.locked === true
     syncPetCursor()
     // 角色大小变了：按同一组边距重新落点，贴边放大也不会顶出去
@@ -3259,9 +3254,8 @@ function mountPet(ctx) {
   }
 
   /** Single entry point for both polling and the SSE stream. */
-  function applySnapshot(snapshot, fromServer) {
+  function applySnapshot(snapshot, receiveVisual = visual.receive) {
     if (disposed || !snapshot) return
-    if (fromServer) settleVisual(snapshot)
     // 服务端告别帧：插件 dispose 时在路由注销前经 SSE 推送（issue #34），
     // 收到即自拆——这是「关闭插件时网页桌宠立即消失」的主路径，毫秒级。
     if (snapshot.kind === 'plugin-gone') {
@@ -3335,6 +3329,8 @@ function mountPet(ctx) {
       }
       return
     }
+    if (snapshot.kind) return
+    receiveVisual(snapshot)
     var firstSnapshot = !lastSnapshot
     lastSnapshot = snapshot
     if (firstSnapshot) receiveWindow()
@@ -3411,7 +3407,7 @@ function mountPet(ctx) {
       }
       if (!snapshot?.kind || snapshot.kind === 'download') appliedStateRequest = ++nextStateRequest
       if (snapshot && !snapshot.kind) stateGoneStreak = 0
-      applySnapshot(snapshot, true)
+      applySnapshot(snapshot)
     }
     // 连接一断就立刻补一次轮询（issue #34）：插件停用时 hub.close() 掐断 SSE，
     // onerror 即时触发，配合 404 藏匿把「关插件→桌宠消失」压到一个轮询周期内，
@@ -3503,7 +3499,7 @@ function mountPet(ctx) {
   // are now the same size, this just sets a consistent width.
   function applyOffset(mood) {
     // 与 applyVisuals 同一口径：写入被快照确认前，旧快照的 scale 不得把宽度打回去。
-    var scale = resolveVisual('scale', (lastSnapshot && lastSnapshot.scale) || 1)
+    var scale = visual.getSnapshot().scale
     img.style.width = Math.round(180 * scale) + 'px'
     applyMirror(lastSnapshot)
   }
@@ -3673,13 +3669,15 @@ function mountPet(ctx) {
     // 世代过期（插件已重新求值）：旧实例自拆，避免页面里残留第二只宠物
     if (window.__rm2PetGeneration !== generation) { teardownPetClient(); return }
     var request = ++nextStateRequest
+    var receiveVisual = visual.beginRead()
     var httpStatus
     fetchState(function (status) { httpStatus = status }).then(function (snapshot) {
-      if (disposed || request < appliedStateRequest) return
+      if (disposed) return
+      if (request < appliedStateRequest) return receiveVisual(snapshot, true)
       appliedStateRequest = request
       if (snapshot) {
         stateGoneStreak = 0
-        applySnapshot(snapshot, true)
+        applySnapshot(snapshot, receiveVisual)
         return
       }
       if (httpStatus === 404) {
@@ -3814,14 +3812,7 @@ function mountPet(ctx) {
     e.preventDefault()
     hidePetTip()
     if (!lastSnapshot) return
-    var delta = e.deltaY < 0 ? 0.05 : -0.05
-    // 以本地未确认值为基数：否则快速滚动时每格都拿旧的服务器值 +0.05，
-    // 发出去的是一串几乎相同的值（图案要等快照回来才动）。
-    var held = visualHold.scale
-    var next = Math.min(2, Math.max(0.5, (held ? held.value : (lastSnapshot.scale ?? 1)) + delta))
-    next = Math.round(next * 20) / 20
-    previewVisual('scale', next)
-    commitVisual('scale', next)
+    visual.wheel(e.deltaY)
   }, { passive: false })
 
   // ---- context menu ----
@@ -3859,7 +3850,8 @@ function mountPet(ctx) {
   // 名称列由 .rm2-pet-menu-item>span:first-child 的 flex:1 吃掉余量，滑块因此对齐。
   // 名称列**故意不设 min-width:0**：可交互行永不收缩，菜单变窄会变成可见溢出，
   // 而不是把「角色大小」静默截成「角色大…」（截断只留给状态行）。
-  function makeSliderRow(label, min, max, value, onInput) {
+  var menuSliders = {}
+  function makeSliderRow(label, min, max, field) {
     var row = mk('div', '')
     row.className = 'rm2-pet-menu-item'
     var slider = mk('input', '')
@@ -3873,14 +3865,16 @@ function mountPet(ctx) {
     slider.min = String(min)
     slider.max = String(max)
     slider.step = '0.05'
-    slider.value = String(value)
-    var pct = mk('span', '', Math.round(value * 100) + '%')
+    var pct = mk('span', '')
     pct.className = 'tick rm2-pet-menu-pct'
+    menuSliders[field] = function (value) {
+      slider.value = String(value)
+      pct.textContent = Math.round(value * 100) + '%'
+    }
+    menuSliders[field](visual.getSnapshot()[field])
     slider.addEventListener('input', function () {
       if (disposed || !canEditPet()) return
-      var next = Number(slider.value)
-      pct.textContent = Math.round(next * 100) + '%'
-      onInput(next)
+      visual.edit(field, Number(slider.value))
     })
     row.appendChild(mk('span', '', label))
     row.appendChild(slider)
@@ -3909,14 +3903,8 @@ function mountPet(ctx) {
     container.appendChild(status)
     container.appendChild(makeSep())
     // ---- 外观：即时可见，全部就地调 ----
-    container.appendChild(makeSliderRow('角色大小', 0.5, 2, resolveVisual('scale', (snap && snap.scale) || 1), function (next) {
-      previewVisual('scale', next)
-      commitVisual('scale', next)
-    }))
-    container.appendChild(makeSliderRow('透明度', 0.3, 1, resolveVisual('opacity', (snap && snap.opacity) || 1), function (next) {
-      previewVisual('opacity', next)
-      commitVisual('opacity', next)
-    }))
+    container.appendChild(makeSliderRow('角色大小', 0.5, 2, 'scale'))
+    container.appendChild(makeSliderRow('透明度', 0.3, 1, 'opacity'))
     container.appendChild(makeToggleRow('左右镜像', snap ? snap.mirror === true : false, function () {
       var next = !(lastSnapshot ? lastSnapshot.mirror === true : false)
       void patchConfig('mirror', next)
@@ -4207,7 +4195,8 @@ function mountPet(ctx) {
     tornDown = true
     cancelNavigation()
     for (var event of editEvents) document.removeEventListener(event, noteEdit, true)
-    if (activePetTeardown === teardownPetClient) activePetTeardown = null
+    if (activePet?.teardown === teardownPetClient) activePet = null
+    visual.dispose()
     if (pluginCtx === ctx) {
       pluginCtx = null
       syncedSettings = undefined
@@ -4259,9 +4248,6 @@ function mountPet(ctx) {
     if (pulseFallbackTimer) window.clearTimeout(pulseFallbackTimer)
     if (confirmHideTimer) window.clearTimeout(confirmHideTimer)
     teardownUpdateUi()
-    for (const field of Object.keys(visualTimers)) window.clearTimeout(visualTimers[field])
-    visualTimers = {}
-    visualHold = {}
     bubbleIdle.cancel()
     for (const el of bubbleEls.values()) clearBubbleTitleTimer(el)
     bubbleEls.clear()
@@ -4272,9 +4258,9 @@ function mountPet(ctx) {
     root.remove()
     menu.remove()
   }
+  activePet = { generation: generation, visual: visual, teardown: teardownPetClient }
   ctx.effect(function () { return teardownPetClient })
   onPluginGone(teardownPetClient)
-  activePetTeardown = teardownPetClient
   // 诊断入口：控制台 __rm2Pet.roots() 正常应为 1；出现两只时先看它。
   try {
     window.__rm2Pet = {
@@ -4345,12 +4331,12 @@ function registerSettingsSlots(ctx) {
 
 function apply(ctx, config) {
   if (typeof document === 'undefined' || !document.body) return
-  try { activePetTeardown?.() } catch (e) { /* 旧实例收尾失败不阻断新实例 */ }
+  try { activePet?.teardown() } catch (e) { /* 旧实例收尾失败不阻断新实例 */ }
   pluginCtx = ctx
   syncedSettings = config
 
-  registerSettingsSlots(ctx)
   mountPet(ctx)
+  registerSettingsSlots(ctx)
   resumePendingUpdate()
 }
 

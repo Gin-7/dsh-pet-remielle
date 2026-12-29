@@ -10,14 +10,46 @@ function snapshot(overrides) {
   })
 }
 
+test('缩放或透明度变化才推进外观版本，调回原值仍能区分迟到的快照', () => {
+  const config = { scale: 1, opacity: 1 }
+  const read = snapshot({ getConfig: () => config })
+  const first = read().visualRevision
+  config.mirror = true
+  assert.equal(read().visualRevision, first)
+  config.scale = 1.25
+  assert.equal(read().visualRevision, first + 1)
+  config.scale = 1
+  assert.equal(read().visualRevision, first + 2)
+  config.opacity = 0.75
+  assert.equal(read().visualRevision, first + 3)
+})
+
+test('配置回执按宿主写后的有效值标记外观版本，每次只读一次配置', async () => {
+  let reads = 0
+  const handler = createConfigHandler({
+    get() { reads++; return { opacity: 0.75 } },
+    update() {},
+  })
+  const first = await invoke(handler, 'PATCH', { opacity: 0.75 })
+  const second = await invoke(handler, 'PATCH', { opacity: 0.9 })
+  assert.equal(reads, 2)
+  assert.equal(second.body.opacity, 0.75)
+  assert.equal(first.body.visualRevision, 1)
+  assert.equal(second.body.visualRevision, first.body.visualRevision)
+})
+
 test('local config accepts a credential change but neither responses nor snapshots echo it', async () => {
   const config = { platformToken: 'previous-value', showBubble: false }
-  const handler = createConfigHandler({ get: () => config, update: patch => Object.assign(config, patch) })
+  const handler = createConfigHandler({ get: () => config, update: patch => Object.assign(config, patch) }, { bootId: 'test' })
   const read = await invoke(handler)
   const sizing = { bubbleAutoWidth: false, bubbleMaxWidth: 510, bubbleFixedWidth: 220, bubbleAutoHeight: false, bubblePaddingY: 12, bubbleFixedHeight: 120 }
   const write = await invoke(handler, 'PATCH', { platformToken: 'replacement-value', openRequestOnClick: false, ...sizing })
   assert.equal(read.status, 200)
   assert.equal(write.status, 200)
+  for (const response of [read.body, write.body]) {
+    assert.equal(Object.hasOwn(response, 'bootId'), false)
+    assert.equal(Object.hasOwn(response, 'visualRevision'), false)
+  }
   assert.equal(config.platformToken, 'replacement-value')
   const state = snapshot({ getConfig: () => config, getPetId: () => null })()
   for (const response of [read.body, write.body, state]) {

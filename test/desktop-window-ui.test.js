@@ -11,6 +11,7 @@ import { DESKTOP_ENDPOINT } from '../src/index.js'
 import { invoke, startHost } from './helpers/host.mjs'
 import petTip from '../src/pet-tip.cjs'
 import sessionOrder from '../src/session-order.cjs'
+import visualSync from '../src/visual-sync.cjs'
 
 const source = (file) => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
 const html = source('pet-view.html')
@@ -30,13 +31,13 @@ function element() {
 }
 
 function loadView(context, options = {}) {
-  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 })
   const brand = html.match(/<template id="bubbleBrand">([\s\S]*?)<\/template>/)[1]
   const template = { content: { firstElementChild: { cloneNode: () => ({ svg: brand }) } } }
   const posts = []
   let opened = 0
   const view = {
-    __rm2PetTip: petTip, __rm2SessionOrder: sessionOrder, __rm2BubbleTitle: bubbleTitle,
+    __rm2PetTip: petTip, __rm2SessionOrder: sessionOrder, __rm2BubbleTitle: bubbleTitle, __rm2VisualSync: visualSync,
     document: {
       body: element(), documentElement: element(), createElement: element, querySelector: element,
       getElementById: (id) => id === 'bubbleBrand' ? template : element(),
@@ -46,7 +47,7 @@ function loadView(context, options = {}) {
       async openDshPage() { opened++; return true },
       async openPendingSession(sessionId) { posts.push(['open-pending-session', sessionId]) },
     },
-    setInterval, setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {},
+    Date, setInterval, setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {},
     EventSource: class { constructor(url) { this.url = url } },
     async fetch(url, options) {
       if (options.method === 'POST') posts.push([url, JSON.parse(options.body)])
@@ -114,6 +115,151 @@ test('桌面气泡按当前卡片分派点击，待机复用网页，只有审�
     [root + '/session/open', { sessionId: 'work', approve: false, completed: true }],
     [root + '/completion/ack', { sessionId: 'work', clearPulse: true }],
   ])
+})
+
+async function loadVisualView(context) {
+  const events = {}
+  const patches = []
+  const replies = []
+  let state = { petId: 'pet', sessions: [], scale: 1, opacity: 1, bubbleScaleSync: true, visualRevision: 1 }
+  let reads = 0
+  const { view } = loadView(context, {
+    addEventListener(name, callback) { events[name] = callback },
+    async fetch(url, options) {
+      if (url === root + '/config' && options.method === 'PATCH') {
+        patches.push(JSON.parse(options.body))
+        return new Promise(resolve => replies.push(resolve))
+      }
+      assert.equal(url, root + '/state')
+      reads++
+      const snapshot = { ...state }
+      return { ok: true, json: async () => snapshot }
+    },
+  })
+  // 给气泡留足空间，避免贴边布局主动缩小气泡，掩盖角色和气泡的比例差异。
+  view.petBox.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 })
+  await setImmediate()
+  const sliders = []
+  view.document.createElement = tag => {
+    const node = element()
+    if (tag === 'input') sliders.push(node)
+    return node
+  }
+  return {
+    patches, reads: () => reads,
+    async tick(ms) { context.mock.timers.tick(ms); await setImmediate() },
+    wheel(steps) {
+      for (let i = 0; i < Math.abs(steps); i++) events.wheel({ deltaY: -Math.sign(steps), preventDefault() {} })
+    },
+    menu() {
+      if (view.menuOpen) view.closeMenu()
+      sliders.length = 0
+      events.contextmenu({ preventDefault() {} })
+      return { scale: sliders[0], opacity: sliders[1] }
+    },
+    send(values, version = state.visualRevision + 1) {
+      const frame = { ...state, ...values, visualRevision: version }
+      if (version > state.visualRevision) state = frame
+      view.source.onmessage({ data: JSON.stringify(frame) })
+    },
+    async reply(ok, saved) {
+      if (ok && saved) state = { ...state, ...saved, visualRevision: state.visualRevision + 1 }
+      replies.shift()({ ok, status: ok ? 200 : 409, json: async () => state })
+      await setImmediate()
+    },
+    check(scale, opacity) {
+      assert.equal(view.imgEl.style.width, Math.round(180 * scale) + 'px')
+      assert.equal(view.bubbleStack.style.zoom, String(scale))
+      assert.equal(view.imgEl.style.opacity, String(opacity))
+    },
+  }
+}
+
+function slide(input, value) {
+  input.value = String(value)
+  input.oninput()
+}
+
+test('按录屏六段滚轮节奏和每次 1.1 秒的串行保存回放，停手后不再出现旧尺寸', async context => {
+  const h = await loadVisualView(context)
+  h.send({ scale: 0.65 })
+  // 在每段末尾输入，单独推进去抖和回执时间，避免大跨度 tick 改变请求顺序。
+  let now = 0
+  async function at(ms, steps, target) {
+    await h.tick(ms - now)
+    now = ms
+    if (steps) h.wheel(steps)
+    h.check(target, 1)
+  }
+  await at(1125, 7, 1)
+  await at(1325, 0, 1)
+  await at(1542, 7, 1.35)
+  await at(1958, -9, 0.9)
+  await at(2417, -7, 0.55)
+  await at(2425, 0, 0.55)
+  h.send({ scale: 1 })
+  await h.reply(true)
+  h.check(0.55, 1)
+  await at(2617, 0, 0.55)
+  await at(3250, 7, 0.9)
+  await at(3625, 7, 1.25)
+  await at(3717, 0, 1.25)
+  h.send({ scale: 0.55 })
+  await h.reply(true)
+  h.check(1.25, 1)
+  await at(3825, 0, 1.25)
+  await at(4925, 0, 1.25)
+  const before = h.reads()
+  await h.reply(true, { scale: 1.25 })
+  assert.equal(h.reads(), before, '带版本的回执无需再查询状态')
+  h.send({ scale: 0.55 }, 4)
+  h.check(1.25, 1)
+  await at(8500, 0, 1.25)
+  assert.deepEqual(h.patches, [{ scale: 1 }, { scale: 0.55 }, { scale: 1.25 }])
+})
+
+test('桌面菜单重开保留预览，缩放写入期间透明度仍能独立同步', async context => {
+  const h = await loadVisualView(context)
+  const sliders = h.menu()
+  slide(sliders.opacity, 0.75)
+  await h.tick(200)
+  slide(sliders.scale, 1.15)
+  slide(sliders.scale, 1.25)
+  await h.tick(1600)
+  h.send({ scale: 0.8, opacity: 0.65 })
+  h.check(1.25, 0.75)
+  const reopened = h.menu()
+  assert.equal(reopened.scale.value, '1.25')
+  assert.equal(reopened.opacity.value, '0.75')
+  assert.deepEqual(h.patches, [{ opacity: 0.75 }])
+  await h.reply(true, { opacity: 0.75 })
+  assert.deepEqual(h.patches, [{ opacity: 0.75 }, { scale: 1.25 }])
+  h.send({ opacity: 0.5 })
+  h.check(1.25, 0.5)
+  await h.reply(true, { scale: 1.25 })
+  h.send({ scale: 0.95 })
+  h.check(0.95, 0.5)
+})
+
+test('桌面两项同时被拒只刷新一次，下一次滑动仍能保存', async context => {
+  const h = await loadVisualView(context)
+  const { scale, opacity } = h.menu()
+  slide(scale, 1.2)
+  slide(opacity, 0.45)
+  await h.tick(200)
+  h.send({ scale: 1.35, opacity: 0.8 })
+  h.check(1.2, 0.45)
+  const reads = h.reads()
+  await h.reply(false)
+  assert.equal(h.reads(), reads + 1)
+  h.check(1.35, 0.8)
+  assert.equal(opacity.value, '0.8')
+  slide(opacity, 0.55)
+  await h.tick(200)
+  assert.deepEqual(h.patches, [{ scale: 1.2, opacity: 0.45 }, { opacity: 0.55 }])
+  // 宿主调整了输入时，以回执的实际值为准。
+  await h.reply(true, { opacity: 0.6 })
+  h.check(1.35, 0.6)
 })
 
 function startWindow(context) {

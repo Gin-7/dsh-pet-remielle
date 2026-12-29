@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { base, createHarness } from './helpers/client-harness.mjs'
 
 function reports(harness) {
@@ -41,7 +42,13 @@ test('前台才上报选中会话，隐藏时忽略焦点事件，卸载只清�
 test('无 layout 时重挂载只留一个实例，卸载后不再上报或确认旧会话', async () => {
   const harness = createHarness('old', true, {}, false)
   assert.equal(harness.roots(), 1)
+  harness.send(base)
+  const dock = harness.elements.find(node => node.title === '拖动我 · 点击互动 · 右键菜单')
+  dock.listeners.get('wheel')[0]({ deltaY: -1, preventDefault() {} })
   harness.window.__rm2PetGeneration++
+  harness.flushTitleTimers(200)
+  await setImmediate()
+  assert.ok(!harness.fetches.some(r => r.options.method === 'PATCH'), '旧实例不能在轮询自拆前补写外观')
   await harness.pollState(200, base)
   assert.equal(harness.roots(), 0, '上一代实例应在轮询时自行拆除')
   harness.applyAgain()
@@ -113,7 +120,7 @@ test('桌面窗就绪才隐藏网页，失败后菜单显示原因并直接重�
   harness.dispose()
 })
 
-test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，镜像仅作用于贴纸', () => {
+test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，镜像仅作用于贴纸', async () => {
   const harness = createHarness()
   harness.send({ ...base, scale: 0.75, mirror: true })
   const image = harness.elements.find((node) => node.tag === 'img')
@@ -137,8 +144,11 @@ test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，�
   }
   assert.equal(image.style.width, '270px')
   assert.equal(stack.style.zoom, '1.5')
+  harness.flushTitleTimers(199)
+  await setImmediate()
   assert.deepEqual(writes(), [])
-  harness.flushTitleTimers()
+  harness.flushTitleTimers(200)
+  await setImmediate()
   assert.deepEqual(writes(), [{ scale: 1.5 }])
   harness.send({ ...base, scale: 0.75, mirror: false })
   assert.equal(image.style.width, '270px')
@@ -148,11 +158,181 @@ test('缩放滑块和滚轮连续预览只写尾值，旧快照不能反弹，�
   for (let step = 0; step < 3; step++) dock.listeners.get('wheel')[0]({ deltaY: -1, preventDefault() {} })
   assert.equal(image.style.width, '297px')
   assert.equal(writes().length, 1)
-  harness.flushTitleTimers()
+  harness.flushTitleTimers(200)
+  await setImmediate()
   assert.deepEqual(writes(), [{ scale: 1.5 }, { scale: 1.65 }])
-  harness.send({ ...base, scale: 1.65 })
+  await harness.pollState(200, { ...base, scale: 1.65 })
   harness.send({ ...base, scale: 1.2 })
   assert.equal(image.style.width, '216px')
+  harness.dispose()
+})
+
+// 每次表单写入由测试决定何时完成，允许在请求未返回时继续操作、推送和轮询。
+function visualHarness({ writable = true, initial = base } = {}) {
+  const writes = []
+  function save(patch) {
+    const { promise, resolve } = Promise.withResolvers()
+    writes.push({ patch, resolve })
+    return promise
+  }
+  const form = {
+    getSnapshot: () => ({ status: 'ready', writable, value: initial }),
+    set: (key, value) => save({ [key]: value }),
+    mutate: ops => save(Object.fromEntries(ops.map(({ path, value }) => [path[0], value]))),
+  }
+  const h = createHarness('other', true, {}, true, { configForms: { get: () => form } })
+  h.send(initial)
+  const image = h.elements.find(node => node.tag === 'img')
+  const stack = h.elements.find(node => node.className === 'rm2-pet-bubbles')
+  const dock = h.elements.find(node => node.title === '拖动我 · 点击互动 · 右键菜单')
+  dock.listeners.get('contextmenu')[0]({ preventDefault() {}, stopPropagation() {} })
+  const [scale, opacity] = h.elements.filter(node => node.className === 'rm2-pet-menu-slider')
+  function slide(slider, value) {
+    slider.value = String(value)
+    slider.listeners.get('input')[0]()
+  }
+  function wheel(steps) {
+    for (let i = 0; i < Math.abs(steps); i++) {
+      dock.listeners.get('wheel')[0]({ deltaY: -Math.sign(steps), preventDefault() {} })
+    }
+  }
+  async function flush() {
+    h.flushTitleTimers(200)
+    await setImmediate()
+  }
+  return { h, image, stack, scale, opacity, slide, wheel, flush, writes }
+}
+
+test('连续三次保存后，较早的同值推送不能提前确认，轮询被推送抢先仍能同步外观', async context => {
+  const state = (visualRevision, scale) => ({ ...base, visualRevision, scale })
+  const { h, image, slide, scale, flush, writes } = visualHarness({ initial: state(1, 1) })
+  context.after(h.dispose)
+  for (const value of [1.25, 0.55, 1.25]) {
+    slide(scale, value)
+    await flush()
+    writes.at(-1).resolve(true)
+    await setImmediate()
+  }
+  h.send(state(2, 1.25))
+  h.send(state(3, 0.55))
+  assert.equal(image.style.width, '225px')
+  // 外部调整为 80%，旧 SSE 抢先到达，轮询只能更新外观，不能覆盖新的会话状态。
+  const read = h.pollState(200, { ...state(5, 0.8), mirror: true })
+  h.send(state(4, 1.25))
+  await read
+  assert.equal(image.style.width, '144px')
+  assert.equal(image.style.transform, '')
+})
+
+test('网页表单拒写时恢复上次保存的缩放和宿主最新透明度，不绕过权限写 HTTP', async context => {
+  const { h, image, stack, slide, scale, opacity, flush, writes } = visualHarness()
+  context.after(h.dispose)
+  const reads = () => h.fetches.filter(({ url }) => url.endsWith('/state')).length
+  const before = reads()
+  slide(scale, 1.25)
+  await flush()
+  slide(scale, 1.5)
+  slide(opacity, 0.7)
+  await flush()
+  h.send({ ...base, opacity: 0.9 })
+  writes[0].resolve(true)
+  await setImmediate()
+  assert.equal(image.style.width, '270px')
+  assert.equal(image.style.opacity, '0.7')
+  writes[1].resolve(false)
+  await setImmediate()
+  assert.equal(image.style.width, '225px')
+  assert.equal(scale.value, '1.25')
+  assert.equal(reads(), before + 1, '连续两批结束后只主动查询一次')
+  assert.equal(stack.style.zoom, '1.25')
+  assert.equal(image.style.opacity, '0.9')
+  assert.ok(!h.fetches.some(({ options }) => options.method === 'PATCH'))
+})
+
+test('网页分段滚轮 55% → 90% → 125% 穿插透明度，慢保存和滞后快照都不回放中间值', async context => {
+  const { h, image, stack, opacity, slide, wheel, flush, writes } = visualHarness()
+  context.after(h.dispose)
+  wheel(-9)
+  await flush()
+  assert.deepEqual(writes.map(write => write.patch), [{ scale: 0.55 }])
+  wheel(7)
+  slide(opacity, 0.8)
+  assert.equal(image.style.width, '162px')
+  await flush()
+  slide(opacity, 0.65)
+  wheel(7)
+  assert.equal(image.style.width, '225px')
+  assert.equal(stack.style.zoom, '1.25')
+  assert.equal(image.style.opacity, '0.65')
+  const preview = h.styleWrites.length
+  await flush()
+  h.send({ ...base, visualRevision: 2, scale: 0.55 })
+  assert.equal(image.style.width, '225px')
+  await h.pollState(200, { ...base, visualRevision: 3, scale: 0.9, opacity: 0.8 })
+  assert.equal(image.style.opacity, '0.65')
+  assert.equal(writes.length, 1, '首笔尚未完成，缩放和透明度都不能并发写入')
+  writes[0].resolve(true)
+  await flush()
+  assert.deepEqual(writes.map(write => write.patch), [{ scale: 0.55 }, { scale: 1.25, opacity: 0.65 }])
+  const final = { ...base, visualRevision: 4, scale: 1.25, opacity: 0.65 }
+  await h.pollState(200, final)
+  writes[1].resolve(true)
+  await setImmediate()
+  h.send({ ...base, visualRevision: 3, scale: 0.9, opacity: 0.8 })
+  h.send(final)
+  // 最终尺寸正确也可能经历过中间的闪动，因此检查每一次样式写入。
+  for (const { element, key, value } of h.styleWrites.slice(preview)) {
+    if (element === image && key === 'width') assert.equal(value, '225px')
+    if (element === image && key === 'opacity') assert.equal(value, '0.65')
+    if (element === stack && key === 'zoom') assert.equal(value, '1.25')
+  }
+  h.send({ ...base, visualRevision: 5, scale: 1.1, opacity: 0.5 })
+  assert.equal(image.style.width, '198px')
+  assert.equal(image.style.opacity, '0.5')
+  assert.equal(stack.style.zoom, '1.1')
+})
+
+test('网页缩放和透明度恢复 100% 时，下载事件不能代替服务端确认', async context => {
+  const old = { ...base, scale: 0.75, opacity: 0.8 }
+  const { h, image, scale, opacity, slide, flush, writes } = visualHarness({ initial: old })
+  context.after(h.dispose)
+  slide(scale, 1)
+  slide(opacity, 1)
+  await flush()
+  assert.deepEqual(writes.map(w => w.patch), [{ scale: 1, opacity: 1 }])
+  writes[0].resolve(true)
+  await setImmediate()
+  h.send({ kind: 'download', phase: 'progress', percent: 30 })
+  h.send(old)
+  assert.equal(image.style.width, '180px')
+  assert.equal(image.style.opacity, '1')
+})
+
+test('网页卸载后已发出的外观写入返回，不再发送后续值或重绘已移除的贴纸', async () => {
+  const { h, image, wheel, flush, writes } = visualHarness()
+  wheel(1)
+  await flush()
+  wheel(2)
+  await flush()
+  h.dispose()
+  const disposed = h.styleWrites.length
+  writes[0].resolve(false)
+  await setImmediate()
+  assert.equal(writes.length, 1)
+  assert.ok(!h.styleWrites.slice(disposed).some(write => write.element === image))
+})
+
+test('网页只读表单下滚轮和滑块都不能预览或保存外观', async context => {
+  const { h, image, scale, opacity, slide, wheel, flush, writes } = visualHarness({ writable: false })
+  context.after(h.dispose)
+  wheel(2)
+  slide(scale, 1.3)
+  slide(opacity, 0.6)
+  await flush()
+  assert.equal(image.style.width, '180px')
+  assert.equal(image.style.opacity, '1')
+  assert.equal(writes.length, 0)
+  assert.ok(!h.fetches.some(({ options }) => options.method === 'PATCH'))
 })
 
 test('状态和用量页按空闲设置收起，点击或任务恢复时重新展开', () => {

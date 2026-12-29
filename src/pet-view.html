@@ -214,6 +214,7 @@
   <script src="/plugins/dsh-pet-remielle/pet-tip.js"></script>
   <script src="/plugins/dsh-pet-remielle/gif-frame.js"></script>
   <script src="/plugins/dsh-pet-remielle/bubble-title.js"></script>
+  <script src="/plugins/dsh-pet-remielle/visual-sync.js"></script>
   <div class="menu" id="menu"></div>
   <div class="pet">
     <div class="rm2-pet-bubbles" id="bubbleStack" title=""></div>
@@ -554,18 +555,19 @@
     return sep
   }
   // 写回宿主 config 的统一入口：菜单里所有可调项都走这里，不各写一份 fetch。
-  function patchConfig(body) {
+  function patchConfig(body, signal) {
     return fetch('/plugins/dsh-pet-remielle/config', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
+      signal: signal,
     }).catch(function () {})
   }
   // 滑块行：与网页端 client.core.js makeSliderRow 同构（同标签、同范围、同百分比位）。
   // 宽度/间距/百分比位全走 CSS 类（.menu-slider / .menu-pct），与网页端逐项对齐；
   // 名称列由 .menu-item > span:first-child 的 flex:1 吃掉余量，两行滑块因此对齐。
-  // Live preview goes through apply(); persistence through /config.
-  function menuSliderRow(label, min, max, cur, onInput) {
+  var menuSliders = {}
+  function menuSliderRow(label, min, max, field) {
     var row = document.createElement('div')
     row.className = 'menu-item'
     var labelEl = document.createElement('span')
@@ -578,12 +580,13 @@
     slider.step = 0.05
     var pct = document.createElement('span')
     pct.className = 'tick menu-pct'
-    slider.value = String(cur)
-    pct.textContent = Math.round(cur * 100) + '%'
+    menuSliders[field] = function (value) {
+      slider.value = String(value)
+      pct.textContent = Math.round(value * 100) + '%'
+    }
+    menuSliders[field](visual.getSnapshot()[field])
     slider.addEventListener('input', function () {
-      var next = Number(slider.value)
-      pct.textContent = Math.round(next * 100) + '%'
-      onInput(next)
+      visual.edit(field, Number(slider.value))
     })
     row.appendChild(labelEl)
     row.appendChild(slider)
@@ -601,14 +604,8 @@
     menuEl.appendChild(menuRow((MOOD_TEXTS[menuMood] || '待机中') + ' · ' + (snap ? snap.message : '连接中') + (running ? ' · 运行中' : ''), null, null))
     menuEl.appendChild(menuSep())
     // ---- 外观：即时可见，全部就地调 ----
-    menuEl.appendChild(menuSliderRow('角色大小', 0.5, 2, (snap && snap.scale) || 1, function (next) {
-      previewVisual('scale', next)
-      commitVisual('scale', next)
-    }))
-    menuEl.appendChild(menuSliderRow('透明度', 0.3, 1, (snap && snap.opacity) || 1, function (next) {
-      previewVisual('opacity', next)
-      commitVisual('opacity', next)
-    }))
+    menuEl.appendChild(menuSliderRow('角色大小', 0.5, 2, 'scale'))
+    menuEl.appendChild(menuSliderRow('透明度', 0.3, 1, 'opacity'))
     menuEl.appendChild(menuRow('左右镜像', snap ? snap.mirror === true : false, function () {
       var next = !(lastSnapshot ? lastSnapshot.mirror === true : false)
       patchConfig({ mirror: next })
@@ -1256,41 +1253,19 @@
     return topEntry
   }
 
-  // ---- 外观字段（scale/opacity）：本地预览 + 尾值合并写入 + 快照让位（与网页端同构）----
-  // 滑块/滚轮每个 input/wheel 都发一次 PATCH 时，单次配置写入 160–500ms 且串行，
-  // 拖满一次会排 5–8 秒；期间旧快照会把乐观预览打回旧值，随后再随排队写入逐级放大。
-  // 现在输入只改本地预览，200ms 尾值合并成一次写入；写入被快照确认前（或 1.5s 超时前）
-  // 旧快照不得覆盖本地目标值。
-  var VISUAL_COMMIT_MS = 200
-  var VISUAL_HOLD_MS = 1500
-  var visualTimers = {}
-  var visualHold = {}
-
-  // 只在超时后交还快照。注意不能「值相等就清 hold」：本地预览自己也会走
-  // apply()，那样预览刚一应用就把 hold 清掉，随后到达的旧快照立刻把图案打回。
-  function resolveVisual(field, serverValue) {
-    var hold = visualHold[field]
-    if (!hold) return serverValue
-    if (Date.now() > hold.until) { delete visualHold[field]; return serverValue }
-    return hold.value
-  }
-
-  function previewVisual(field, value) {
-    visualHold[field] = { value: value, until: Date.now() + VISUAL_HOLD_MS }
-    if (!lastSnapshot) return
-    lastSnapshot = Object.assign({}, lastSnapshot)
-    lastSnapshot[field] = value
-    apply(lastSnapshot)
-  }
-
-  function commitVisual(field, value) {
-    var pending = visualTimers[field]
-    if (pending) clearTimeout(pending)
-    visualTimers[field] = setTimeout(function () {
-      delete visualTimers[field]
-      patchConfig({ [field]: value })
-    }, VISUAL_COMMIT_MS)
-  }
+  if (!window.__rm2VisualSync) throw new Error('外观同步脚本 visual-sync.js 加载失败，请重启 DSH')
+  var visual = window.__rm2VisualSync.create({
+    save: patchConfig,
+    refresh: poll,
+  })
+  visual.subscribe(function (status) {
+    if (!lastSnapshot || status === 'snapshot') return
+    applyVisuals(lastSnapshot)
+    fitBubble()
+  })
+  window.addEventListener('pagehide', function (event) {
+    if (!event.persisted) visual.dispose()
+  })
 
   function refreshBubbleArea() {
     var request = ++areaRequest
@@ -1316,8 +1291,7 @@
       var box = petBox.getBoundingClientRect()
       var pet = imgEl.getBoundingClientRect()
       var area = bubbleArea || { left: 0, top: 0, right: box.width, bottom: box.height }
-      var scale = resolveVisual('scale', lastSnapshot.scale || 1)
-      var zoom = __tip.bubbleZoomOf(Object.assign({}, lastSnapshot, { scale: scale }))
+      var zoom = __tip.bubbleZoomOf({ ...lastSnapshot, scale: visual.getSnapshot().scale })
       bubbleLayout.fit(container, card, lastSnapshot, zoom, {
         left: pet.left - box.left, top: pet.top - box.top, width: pet.width, bottom: pet.top + pet.height - box.top,
       }, area)
@@ -1329,10 +1303,15 @@
     reportHitRects()
   }
 
-  function applyTransform(mood, snapshot) {
-    var scale = resolveVisual('scale', snapshot.scale || 1)
+  function applyVisuals(snapshot) {
+    var { scale, opacity } = visual.getSnapshot()
     imgEl.style.width = Math.round(180 * scale) + 'px'
     imgEl.style.transform = snapshot.mirror === true ? 'scaleX(-1)' : ''
+    imgEl.style.opacity = String(opacity)
+    if (menuOpen) {
+      menuSliders.scale?.(scale)
+      menuSliders.opacity?.(opacity)
+    }
   }
 
   /* 主题来源优先级：宿主上报（快照 hostTheme，由网页端 POST /theme 得到）> 系统偏好。
@@ -1372,8 +1351,9 @@
     if (petPaused && !petAnimatedSrc) freezeCurrentPetFrame()
   })
 
-  function apply(snapshot) {
+  function apply(snapshot, receiveVisual = visual.receive) {
     if (!snapshot || snapshot.kind) return
+    receiveVisual(snapshot)
     lastSnapshot = snapshot
     syncWindowPosition(snapshot)
     // 网页端经宿主快照上报的当前会话；空串/缺失视为无（判空后回落 undefined）
@@ -1480,8 +1460,7 @@
       imgEl.src = src
       imgEl.dataset.mood = mood
     }
-    applyTransform(mood, snapshot)
-    imgEl.style.opacity = String(resolveVisual('opacity', snapshot.opacity ?? 1))
+    applyVisuals(snapshot)
     schedulePulseFallback(snapshot)
     fitBubble()
     if (imgEl.complete && imgEl.naturalWidth > 0) reportViewReady()
@@ -1504,12 +1483,14 @@
   }
   function poll() {
     var request = ++nextStateRequest
+    var receiveVisual = visual.beginRead()
     fetch('/plugins/dsh-pet-remielle/state', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (snapshot) {
-        if (!snapshot || request < appliedStateRequest) return
+        if (!snapshot || snapshot.kind) return
+        if (request < appliedStateRequest) return receiveVisual(snapshot, true)
         appliedStateRequest = request
-        apply(snapshot)
+        apply(snapshot, receiveVisual)
       })
       .catch(function () {})
   }
@@ -1678,13 +1659,7 @@
     e.preventDefault()
     hidePetTip()
     if (!lastSnapshot) return
-    var delta = e.deltaY < 0 ? 0.05 : -0.05
-    // 以本地未确认值为基数，避免快速滚动时每格都从旧服务器值 +0.05
-    var held = visualHold.scale
-    var next = Math.min(2, Math.max(0.5, (held ? held.value : (lastSnapshot.scale || 1)) + delta))
-    next = Math.round(next * 20) / 20
-    previewVisual('scale', next)
-    commitVisual('scale', next)
+    visual.wheel(e.deltaY)
   }, { passive: false })
 
 </script>

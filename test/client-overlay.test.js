@@ -129,8 +129,12 @@ test('官方菜单复用滑块与开关，动作跟随桌面状态更新，隐�
   h.send({ ...base, desktopMode: true, desktopStatus: 'timeout' })
   assert.equal(changes, 2)
   assert.equal(actions()[2].label, '桌面启动超时 · 点击重试')
+  const beforeRetry = h.fetches.length
   await actions()[2].run()
-  assert.ok(h.fetches.at(-1).url.endsWith('/desktop/start'))
+  // 透明度保存后还可能并行查询 /state，只核对这次重试触发的写请求。
+  const posts = h.fetches.slice(beforeRetry).filter(request => request.options.method === 'POST')
+  assert.equal(posts.length, 1)
+  assert.ok(posts[0].url.endsWith('/desktop/start'))
   off()
   h.send({ ...base, desktopMode: true, desktopActive: true })
   assert.equal(h.target, null)

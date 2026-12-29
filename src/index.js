@@ -299,7 +299,21 @@ export const CONFIG_PATCH_FIELDS = Object.freeze([
   'posRelX', 'posRelY', 'posAnchorX', 'posGapX', 'posAnchorY', 'posGapY', 'desktopX', 'desktopY',
 ])
 
-export function createConfigHandler(settings) {
+// 同一代插件的 PATCH 回执、推送和轮询共用序号。只比较读到的有效外观值，
+// 同一变化经多条路径送达只记一次，调回原值仍会推进版本。
+function createVisualRevision() {
+  let revision = 0, lastScale, lastOpacity
+  return ({ scale, opacity }) => {
+    if (scale !== lastScale || opacity !== lastOpacity) {
+      revision++
+      lastScale = scale
+      lastOpacity = opacity
+    }
+    return revision
+  }
+}
+
+export function createConfigHandler(settings, { bootId, getVisualRevision = createVisualRevision() } = {}) {
   const allowed = new Set(CONFIG_PATCH_FIELDS)
   return async (req, res) => {
     if (!localOnly(req, res)) return
@@ -318,7 +332,12 @@ export function createConfigHandler(settings) {
         throw new Error('desktop channel cannot edit credentials')
       }
       await settings.update(value)
-      jsonResponse(res, 200, clientConfig(settings.get()))
+      const config = clientConfig(settings.get())
+      if (Object.hasOwn(value, 'scale') || Object.hasOwn(value, 'opacity')) {
+        config.bootId = bootId
+        config.visualRevision = getVisualRevision(config)
+      }
+      jsonResponse(res, 200, config)
     } catch (error) {
       jsonResponse(res, 400, { error: error instanceof Error ? error.message : String(error) })
     }
@@ -837,7 +856,7 @@ export function dropSubagentCompletions(completionQueue, isSubagentSession) {
  * `petId` (the active pet) rides along so the client can resolve sticker
  * URLs; it resolves through the registry, not the raw config.
  */
-export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, getBalanceRevision, isReadingReady }) {
+export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, getBalanceRevision, getVisualRevision = createVisualRevision(), isReadingReady }) {
   const petIdOf = typeof getPetId === 'function' ? getPetId : () => DEFAULT_PET_ID
   const bootIdOf = typeof getBootId === 'function' ? getBootId : () => undefined
   const webClientsOf = typeof getWebClients === 'function' ? getWebClients : () => 0
@@ -964,6 +983,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
     return {
       ok: true,
       enabled: config.enabled === true,
+      visualRevision: getVisualRevision(config),
       scale: config.scale,
       mirror: config.mirror === true,
       bubbleScaleSync: config.bubbleScaleSync !== false,
@@ -1550,12 +1570,14 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     }
     return [...byId.values()]
   }
+  const getVisualRevision = createVisualRevision()
   const serveState = createStateSnapshot({
     getLatest: () => withPause(latest),
     getPulse: () => pulse,
     getConfig: settingsNow,
     getPetId: () => registry.activePetId,
     getBootId: () => bootId,
+    getVisualRevision,
     getDesktopStatus: () => desktopStatus,
     getWebClients: () => (hubRef ? hubRef.webSize : 0),
     getBalanceRevision: () => balanceRevision,
@@ -2224,6 +2246,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         bubbleTitleJs = await readFile(new URL('../src/bubble-title.cjs', import.meta.url), 'utf8')
         return bubbleTitleJs
       }
+      let visualSyncJs
 
       // 单条路由注册失败（例如下游插件已占用同一路径）不能拖垮整张表：逐条隔离，
       // 失败只记日志并跳过该条，其余端点照常注册。
@@ -2241,7 +2264,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         }
       }
       httpCtx.effect(
-        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings) }),
+        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings, { bootId, getVisualRevision }) }),
         'dsh-pet-remielle: local settings endpoint',
       )
       httpCtx.effect(
@@ -2481,6 +2504,18 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           res.end(js)
         } }),
         'dsh-pet-remielle: shared bubble card script',
+      )
+      httpCtx.effect(
+        () => registerRoute({ kind: 'exact', path: '/plugins/dsh-pet-remielle/visual-sync.js', handler: async (req, res) => {
+          if (!localOnly(req, res)) return
+          visualSyncJs ??= await readFile(new URL('./visual-sync.cjs', import.meta.url), 'utf8')
+          res.writeHead(200, {
+            'content-type': 'application/javascript; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(visualSyncJs)
+        } }),
+        'dsh-pet-remielle: shared visual sync script',
       )
       httpCtx.effect(
         () => registerRoute({
