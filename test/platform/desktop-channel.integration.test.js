@@ -80,8 +80,12 @@ test('private desktop transport limits renderer actions and delivers live state 
   assert.equal(forbidden.status, 400)
   await forbidden.body.cancel()
   assert.deepEqual(config, { scale: 1 })
-  const allowed = await render(CONFIG_ENDPOINT, 'PATCH', { scale: 1.25 })
-  assert.equal((await allowed.json()).scale, 1.25)
+  const written = await (await render(CONFIG_ENDPOINT, 'PATCH', { scale: 1.25 })).json()
+  const state = await (await render(STATE_ENDPOINT)).json()
+  assert.equal(written.scale, 1.25)
+  assert.ok(written.bootId)
+  assert.equal(written.bootId, state.bootId)
+  assert.equal(written.visualRevision, state.visualRevision)
   const session = { header: { id: 'work' } }
   const emit = host.listeners.get('session/event')
   emit(session, { seq: 1, type: 'turn/start', data: { turn: 1 } })
@@ -111,11 +115,15 @@ test('private desktop transport limits renderer actions and delivers live state 
   emit(session, { seq: 3, type: 'approval/decided', data: { id: 'pending', outcome: 'cancelled' } })
   assert.deepEqual(await reconnect(), [], '请求结束后不再重放')
   await checkSessionNavigation(host.routes, channel, click, petClick)
+  const reset = await (await render(CONFIG_ENDPOINT, 'PATCH', { scale: 1 })).json()
+  assert.equal(reset.visualRevision, written.visualRevision + 1)
   host.close()
   const frames = (await stream.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
   assert.equal(frames[0].scale, 1)
+  assert.equal(written.visualRevision, frames[0].visualRevision + 1)
   const pending = frames.find(frame => frame.sessions?.[0]?.approvalId === 'pending')
   assert.equal(pending.scale, 1.25)
+  assert.equal(pending.visualRevision, written.visualRevision)
   assert.equal(pending.webClients, 0)
   assert.equal(frames.some(frame => frame.kind === 'session-action'), false)
   assert.equal(frames.at(-1).kind, 'plugin-gone')
@@ -288,7 +296,7 @@ test('the desktop page can load its shared scripts and bundled artwork over the 
     assert.match(response.headers.get('content-type'), /javascript/, path)
     runInContext(await response.text(), browser, { filename: path })
   }
-  for (const key of ['__petBalance', '__rm2SessionOrder', '__rm2PetTip', '__rm2GifFrame', '__rm2BubbleTitle']) {
+  for (const key of ['__petBalance', '__rm2SessionOrder', '__rm2PetTip', '__rm2GifFrame', '__rm2BubbleTitle', '__rm2VisualSync']) {
     assert.ok(browser.window[key], key)
   }
   for (const [file, type] of [['01.gif', 'image/gif'], ['pics/1.png', 'image/png']]) {

@@ -244,6 +244,7 @@ export function createSettingsScope(ctx, config = {}, eventCtx = ctx) {
       return eventCtx.on('loader/volatile-update', () => listener(get()), { global: true })
     },
     update(patch) {
+      if (forms.writable === false) throw new Error('settings are read-only')
       return forms.update(PLUGIN_KEY, patch)
     },
   }
@@ -299,7 +300,51 @@ export const CONFIG_PATCH_FIELDS = Object.freeze([
   'posRelX', 'posRelY', 'posAnchorX', 'posGapX', 'posAnchorY', 'posGapY', 'desktopX', 'desktopY',
 ])
 
-export function createConfigHandler(settings) {
+// 同一代插件的 PATCH 回执、推送和轮询共用序号。只比较读到的有效外观值，
+// 同一变化经多条路径送达只记一次，调回原值仍会推进版本。
+function createVisualRevision() {
+  let revision = 0, lastScale, lastOpacity
+  return ({ scale, opacity }) => {
+    if (scale !== lastScale || opacity !== lastOpacity) {
+      revision++
+      lastScale = scale
+      lastOpacity = opacity
+    }
+    return revision
+  }
+}
+
+// 两端共用一条短队列。先等上次保存真正结束，再逐字段筛选。
+// 同值写入也更新次序，保存失败则不占用该次序。客户端超时不会放行后面的写入。
+function createVisualWriter(settings, bootId) {
+  const saved = { scale: 0, opacity: 0 }
+  let tail = Promise.resolve(), pending = 0
+  function write(patch, edit) {
+    const fields = Object.keys(patch)
+    const stamps = edit?.stamps
+    if (!bootId || edit?.bootId !== bootId || !fields.length || fields.length !== Object.keys(stamps ?? {}).length
+      || fields.some(key => !Object.hasOwn(saved, key) || !Number.isFinite(patch[key])
+        || !Number.isSafeInteger(stamps[key]) || stamps[key] <= 0)) {
+      throw new Error('invalid visual edit')
+    }
+    pending++
+    const job = tail.then(async () => {
+      // 两端在同一台机器上。毫秒相同按到达顺序处理，校时后不保留未来的时间。
+      const now = Date.now()
+      const keys = fields.filter(key => stamps[key] >= Math.min(saved[key], now))
+      if (!keys.length) return
+      await settings.update(Object.fromEntries(keys.map(key => [key, patch[key]])))
+      for (const key of keys) saved[key] = Math.min(stamps[key], now)
+    })
+    tail = job.catch(() => {})
+    return job.finally(() => { pending-- })
+  }
+  return { write, get pending() { return pending > 0 } }
+}
+
+export function createConfigHandler(settings, {
+  bootId, getVisualRevision = createVisualRevision(), visualWriter = createVisualWriter(settings, bootId),
+} = {}) {
   const allowed = new Set(CONFIG_PATCH_FIELDS)
   return async (req, res) => {
     if (!localOnly(req, res)) return
@@ -312,13 +357,19 @@ export function createConfigHandler(settings) {
       return
     }
     try {
-      const value = await readJsonBody(req)
+      const { visualEdit, ...value } = await readJsonBody(req)
       if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error('patch contains an unknown setting')
       if (isDesktopRequest(req) && Object.hasOwn(value, 'platformToken')) {
         throw new Error('desktop channel cannot edit credentials')
       }
-      await settings.update(value)
-      jsonResponse(res, 200, clientConfig(settings.get()))
+      if (visualEdit !== undefined) await visualWriter.write(value, visualEdit)
+      else await settings.update(value)
+      const config = clientConfig(settings.get())
+      if (visualEdit || Object.hasOwn(value, 'scale') || Object.hasOwn(value, 'opacity')) {
+        config.bootId = bootId
+        config.visualRevision = getVisualRevision(config)
+      }
+      jsonResponse(res, 200, config)
     } catch (error) {
       jsonResponse(res, 400, { error: error instanceof Error ? error.message : String(error) })
     }
@@ -837,7 +888,7 @@ export function dropSubagentCompletions(completionQueue, isSubagentSession) {
  * `petId` (the active pet) rides along so the client can resolve sticker
  * URLs; it resolves through the registry, not the raw config.
  */
-export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, getBalanceRevision, isReadingReady }) {
+export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, getBootId, getDesktopActive, getDesktopStatus, getWebClients, getActivePet, getStates, getCompletions, getCurrent, getTheme, getSessionTitle, getProject, getBalanceRevision, getVisualRevision = createVisualRevision(), isReadingReady }) {
   const petIdOf = typeof getPetId === 'function' ? getPetId : () => DEFAULT_PET_ID
   const bootIdOf = typeof getBootId === 'function' ? getBootId : () => undefined
   const webClientsOf = typeof getWebClients === 'function' ? getWebClients : () => 0
@@ -964,6 +1015,7 @@ export function createStateSnapshot({ getLatest, getPulse, getConfig, getPetId, 
     return {
       ok: true,
       enabled: config.enabled === true,
+      visualRevision: getVisualRevision(config),
       scale: config.scale,
       mirror: config.mirror === true,
       bubbleScaleSync: config.bubbleScaleSync !== false,
@@ -1550,12 +1602,14 @@ function mount(ctx, config = {}, eventCtx = ctx) {
     }
     return [...byId.values()]
   }
+  const getVisualRevision = createVisualRevision()
   const serveState = createStateSnapshot({
     getLatest: () => withPause(latest),
     getPulse: () => pulse,
     getConfig: settingsNow,
     getPetId: () => registry.activePetId,
     getBootId: () => bootId,
+    getVisualRevision,
     getDesktopStatus: () => desktopStatus,
     getWebClients: () => (hubRef ? hubRef.webSize : 0),
     getBalanceRevision: () => balanceRevision,
@@ -2224,6 +2278,7 @@ function mount(ctx, config = {}, eventCtx = ctx) {
         bubbleTitleJs = await readFile(new URL('../src/bubble-title.cjs', import.meta.url), 'utf8')
         return bubbleTitleJs
       }
+      let visualSyncJs
 
       // 单条路由注册失败（例如下游插件已占用同一路径）不能拖垮整张表：逐条隔离，
       // 失败只记日志并跳过该条，其余端点照常注册。
@@ -2240,14 +2295,18 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           return () => {}
         }
       }
+      const visualWriter = createVisualWriter(settings, bootId)
       httpCtx.effect(
-        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings) }),
+        () => registerRoute({ kind: 'exact', path: CONFIG_ENDPOINT, handler: createConfigHandler(settings, { bootId, getVisualRevision, visualWriter }) }),
         'dsh-pet-remielle: local settings endpoint',
       )
       httpCtx.effect(
         () => registerRoute({ kind: 'exact', path: STATE_ENDPOINT, handler: async (req, res) => {
           if (!localOnly(req, res)) return
-          jsonResponse(res, 200, serveState())
+          const state = serveState()
+          // 保存超时后的核实读取不能把仍在写入的旧值当成最终结果。
+          if (visualWriter.pending) state.visualPending = true
+          jsonResponse(res, 200, state)
         } }),
         'dsh-pet-remielle: local state endpoint',
       )
@@ -2481,6 +2540,18 @@ function mount(ctx, config = {}, eventCtx = ctx) {
           res.end(js)
         } }),
         'dsh-pet-remielle: shared bubble card script',
+      )
+      httpCtx.effect(
+        () => registerRoute({ kind: 'exact', path: '/plugins/dsh-pet-remielle/visual-sync.js', handler: async (req, res) => {
+          if (!localOnly(req, res)) return
+          visualSyncJs ??= await readFile(new URL('./visual-sync.cjs', import.meta.url), 'utf8')
+          res.writeHead(200, {
+            'content-type': 'application/javascript; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          res.end(visualSyncJs)
+        } }),
+        'dsh-pet-remielle: shared visual sync script',
       )
       httpCtx.effect(
         () => registerRoute({

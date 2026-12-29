@@ -9,7 +9,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
   const elements = []
   const fetches = []
   const opened = []
-  const timers = []
+  const timers = new Map()
   const cleanups = []
   let nextTimer = 0
   const styleWrites = []
@@ -162,15 +162,12 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
       return id
     },
     clearInterval(id) { intervals.delete(id) },
-    setTimeout(listener) {
+    setTimeout(listener, ms = 0) {
       const id = ++nextTimer
-      timers.push({ id, listener, cancelled: false })
+      timers.set(id, { listener, ms })
       return id
     },
-    clearTimeout(id) {
-      const timer = timers.find((entry) => entry.id === id)
-      if (timer) timer.cancelled = true
-    },
+    clearTimeout(id) { timers.delete(id) },
     requestAnimationFrame() { return 1 },
     cancelAnimationFrame() {},
   }
@@ -274,10 +271,10 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     current = sessionId
     for (const listener of [...sessionListeners]) listener()
   }
-  function flushTitleTimers() {
-    const queued = timers.splice(0)
-    for (const timer of queued) {
-      if (!timer.cancelled) timer.listener()
+  // 仅触发本轮短定时器时，保留较长的保存超时。
+  function flushTitleTimers(maxDelay = Infinity) {
+    for (const [id, timer] of [...timers]) {
+      if (timer.ms <= maxDelay && timers.delete(id)) timer.listener()
     }
   }
   function dispatchWindowEvent(name, event = {}) {
@@ -308,7 +305,7 @@ export function createHarness(initialCurrent = 'other', autoSelect = true, snaps
     beacons, card, click, dispatchDocumentEvent, dispatchWindowEvent, tickInterval,
     dispose: () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() },
     elements, fetches, navigator: navigatorStub, opened, pollState, react, select, send,
-    setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.length, window,
+    setFocus, setPanelActive, setVisibility, styleWrites, flushTitleTimers, timerCount: () => timers.size, window,
   }
 }
 
